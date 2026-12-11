@@ -64,6 +64,41 @@ def state(db):
     return dict(row)
 
 
+def _extract_post_text(content):
+    parts = []
+    title = (content.get('title') or '').strip()
+    if title:
+        parts.append(title)
+    blocks = content.get('content_v2') or content.get('content') or []
+    if isinstance(blocks, list):
+        for para in blocks:
+            if not isinstance(para, list):
+                continue
+            line = []
+            for node in para:
+                if not isinstance(node, dict):
+                    continue
+                tag = node.get('tag')
+                if tag == 'text':
+                    line.append(node.get('text', ''))
+                elif tag == 'a':
+                    line.append(node.get('text') or node.get('href') or '[链接]')
+                elif tag == 'at':
+                    line.append('@' + (node.get('user_name') or node.get('text') or '某人'))
+                elif tag == 'img':
+                    line.append('[图片]')
+                elif tag == 'media':
+                    line.append('[视频]')
+                elif tag == 'emotion':
+                    line.append('[' + (node.get('emoji_type') or '表情') + ']')
+                elif tag == 'code_block':
+                    line.append(node.get('text', '[代码]'))
+            s = ''.join(line).strip()
+            if s:
+                parts.append(s)
+    return ' '.join(parts).strip()
+
+
 def readable_text(item):
     text = item.get('text')
     if isinstance(text, str):
@@ -75,12 +110,24 @@ def readable_text(item):
         return text.strip()
     if item.get('truncated') and isinstance(item.get('preview'), str):
         return item['preview'][:300].strip() + '…(已截断)'
+    mtype = item.get('type', 'msg')
     content = item.get('content')
+    if mtype == 'post' and isinstance(content, dict):
+        parsed = _extract_post_text(content)
+        if parsed:
+            return parsed[:500]
+    if mtype == 'image':
+        return '[图片]'
+    if mtype == 'sticker':
+        return '[表情包]'
+    if mtype == 'file':
+        name = content.get('file_name', '') if isinstance(content, dict) else ''
+        return f'[文件: {name}]' if name else '[文件]'
     if isinstance(content, dict):
         title = content.get('title', '')
         raw = json.dumps(content, ensure_ascii=False)
-        return (f'[{item.get("type", "post")}] {title} ' if title else f'[{item.get("type", "msg")}] ') + raw[:260]
-    return f'[{item.get("type", "msg")}]'
+        return (f'[{mtype}] {title} ' if title else f'[{mtype}] ') + raw[:260]
+    return f'[{mtype}]'
 
 
 def _single_line_quoted(text):

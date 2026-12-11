@@ -480,6 +480,43 @@ async function loadJobs(){
   }catch(e){notify('加载动态失败：'+e.message,true)}
 }
 
+function formatMsgText(m){
+  if(typeof m.text==='string'){
+    let t=m.text;
+    for(const mn of (m.mentions||[])){
+      const nm=mn.name||peopleMap[mn.id]||fallbackNames[mn.id];
+      if(mn.key&&nm)t=t.split(mn.key).join('@'+nm);
+    }
+    return t;
+  }
+  if(m.type==='image')return '[图片]';
+  if(m.type==='sticker')return '[表情包]';
+  if(m.type==='file')return m.content?.file_name?'[文件: '+m.content.file_name+']':'[文件]';
+  if(m.type==='post'&&m.content&&typeof m.content==='object'){
+    const parts=[];
+    if(m.content.title)parts.push(m.content.title);
+    const blocks=m.content.content_v2||m.content.content||[];
+    if(Array.isArray(blocks)){
+      for(const para of blocks){
+        if(!Array.isArray(para))continue;
+        let line='';
+        for(const n of para){
+          if(!n||typeof n!=='object')continue;
+          if(n.tag==='text')line+=n.text||'';
+          else if(n.tag==='a')line+=n.text||n.href||'[链接]';
+          else if(n.tag==='at')line+='@'+(n.user_name||n.text||'某人');
+          else if(n.tag==='img')line+=' [图片] ';
+          else if(n.tag==='media')line+=' [视频] ';
+          else if(n.tag==='emotion')line+='['+(n.emoji_type||'表情')+']';
+        }
+        if(line.trim())parts.push(line.trim());
+      }
+    }
+    if(parts.length)return parts.join('\n');
+  }
+  return JSON.stringify(m.content||'');
+}
+
 async function loadMessages(){
   try{
     const s=pagerState.messages;
@@ -497,7 +534,7 @@ async function loadMessages(){
       tags.append(el('span','#'+row.seq,'tag'),el('span',who,'tag blue'));
       meta.append(tags,el('span',fmtTime(Number(m.time)/1000)));
       card.append(meta);
-      card.append(el('p',m.text||(m.type==='file'?'[文件]':JSON.stringify(m.content||'')),'draft-text'));
+      card.append(el('p',formatMsgText(m),'draft-text'));
       box.append(card);
     }
     renderPager(document.querySelector('#msgsPager'),res,p=>{pagerState.messages.page=p;loadMessages()});
