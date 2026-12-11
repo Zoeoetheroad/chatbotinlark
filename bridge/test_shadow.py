@@ -57,7 +57,7 @@ class ShadowTests(unittest.TestCase):
         self.add(2,200);batch2=s.reserve(self.db,245)
         data=json.loads(s.prompt(self.db,batch2).split('\n')[-1])
         self.assertEqual(data['recent_context'][0]['archive_seq'],first)
-        self.assertEqual(data['previous_decisions_not_sent'][0]['sent_to_group'],False)
+        self.assertEqual(data['previous_decisions'][0]['sent_to_group'],False)
         self.assertEqual(len(data['messages']),1)
 
 class LowSignalTests(unittest.TestCase):

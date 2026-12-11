@@ -502,7 +502,7 @@ function formatMsgText(m){
         let line='';
         for(const n of para){
           if(!n||typeof n!=='object')continue;
-          if(n.tag==='text')line+=n.text||'';
+          if(n.tag==='text'||n.tag==='md')line+=n.text||'';
           else if(n.tag==='a')line+=n.text||n.href||'[链接]';
           else if(n.tag==='at')line+='@'+(n.user_name||n.text||'某人');
           else if(n.tag==='img')line+=' [图片] ';
@@ -570,7 +570,7 @@ document.querySelector('#cleanJobs').onclick=async()=>{
 };
 document.querySelector('#cleanMessages').onclick=async()=>{
   if(!confirm('清理已经整理过、滑出活跃窗口的更早群消息（至少保留最近 50 条和当前活跃对话）吗？'))return;
-  try{const r=await api('cleanup',{target:'messages',keep:50});notify(r.deleted?`已清理 ${r.deleted} 条更早的归档消息。`:'目前所有消息都在活跃窗口内，暂无可清理项。');pagerState.messages.page=1;await loadMessages();await refresh()}
+  try{const r=await api('cleanup',{target:'messages',keep:50});notify(r.retained_inflight?'正在处理消息，已保留上下文，请稍后清理。':r.deleted?`已清理 ${r.deleted} 条更早的归档消息。`:'暂无可安全清理的消息。');pagerState.messages.page=1;await loadMessages();await refresh()}
   catch(e){notify(e.message,true)}
 };
 document.querySelector('#cleanPrivate').onclick=async()=>{

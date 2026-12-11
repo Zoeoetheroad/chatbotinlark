@@ -4,6 +4,7 @@ import lark_transport
 import datetime, fcntl, json, logging, os, pathlib, queue, re, signal, sqlite3, subprocess, threading, time
 import context_store
 import shadow
+import worker_runtime
 import background
 import conversation_state
 import group_config
@@ -75,6 +76,7 @@ def pack(msg):
                              if k != ('content' if content.get('content_v2') else 'content_v2')}
     else:
         result['content'] = content
+    if msg.get('parent_id'): result['parent_id'] = msg['parent_id']
     if msg.get('deleted'): result['deleted'] = True
     if msg.get('mentions'):
         result['mentions']=[{'key':m.get('key'),'id':m.get('id',{}).get('open_id') if isinstance(m.get('id'),dict) else m.get('id'),'name':m.get('name')} for m in msg['mentions']]
@@ -147,77 +149,82 @@ def database():
 
 def worker():
     db = database()
-    while not STOP.is_set():
-        WAKE_INBOX.clear()
-        row = db.execute("SELECT id,event,attempts FROM inbox WHERE state='pending' AND updated <= ? ORDER BY updated LIMIT 1", (time.time(),)).fetchone()
-        if not row:
+    try:
+        while not STOP.is_set():
+            WAKE_INBOX.clear()
+            row = db.execute("SELECT id,event,attempts FROM inbox WHERE state='pending' AND updated <= ? ORDER BY updated LIMIT 1", (time.time(),)).fetchone()
+            if not row:
+                try:
+                    batch = shadow.reserve(db) if background.observation_enabled(db) else None
+                    if batch:
+                        payload = json.loads(shadow.prompt(db,batch).split('\n')[-1])
+                        target_row = db.execute('SELECT mid FROM context_messages WHERE seq=? AND chat=?',(batch[2],context_store.PILOT)).fetchone()
+                        background.enqueue(db,'shadow:'+str(batch[0]),'shadow',payload,batch[2],target_row[0] if target_row else None,batch[0])
+                        db.execute("UPDATE shadow_batches SET state='queued' WHERE id=? AND state='submitting'",(batch[0],));db.commit()
+                        LOG.info('background shadow queued batch=%s',batch[0])
+                        continue
+                except Exception as exc:
+                    LOG.error('shadow needs attention error_type=%s',type(exc).__name__)
+                    db.rollback()
+                    shadow.recover(db)
+                delay = shadow.next_wake_delay(db) if background.observation_enabled(db) else None
+                cap = 2.0 if group_config.WORKER_ONLY else 15.0
+                wait_sec = cap if delay is None else min(cap, max(0.05, delay))
+                WAKE_INBOX.wait(timeout=wait_sec)
+                continue
+            mid, raw, attempts = row
             try:
-                batch = shadow.reserve(db) if background.observation_enabled(db) else None
-                if batch:
-                    payload = json.loads(shadow.prompt(db,batch).split('\n')[-1])
-                    target_row = db.execute('SELECT mid FROM context_messages WHERE seq=? AND chat=?',(batch[2],context_store.PILOT)).fetchone()
-                    background.enqueue(db,'shadow:'+str(batch[0]),'shadow',payload,batch[2],target_row[0] if target_row else None,batch[0])
-                    db.execute("UPDATE shadow_batches SET state='queued' WHERE id=? AND state='submitting'",(batch[0],));db.commit()
-                    LOG.info('background shadow queued batch=%s',batch[0])
+                event = json.loads(raw)
+                if event.get('chat_id') in group_config.DELEGATES:
+                    delegate(event, group_config.DELEGATES[event['chat_id']])
+                    db.execute("UPDATE inbox SET state='delegated',event='{}',updated=? WHERE id=?",(time.time(),mid));db.commit()
                     continue
+                context_seq = None
+                chat_id = event.get('chat_id')
+                if chat_id == context_store.PILOT:
+                    msg = get_message(event['message_id'], chat_id)
+                    sender = msg.get('sender') or {}
+                    if sender.get('id') == event.get('sender_id') and sender.get('id') != BOT:
+                        packed = pack(msg)
+                        context_seq = context_store.archive(db, chat_id, packed)
+                        if context_seq is not None:
+                            shadow.observe(db, context_seq, mentions_bot(msg), text=packed.get('text'))
+                    snapshot = context_store.context(db, chat_id, context_seq) if context_seq is not None else None
+                    if snapshot is not None: snapshot['conversation'] = conversation_state.snapshot(db)
+                    prompt = build_prompt(event, lambda mid: msg if mid == event['message_id'] else get_message(mid, chat_id), snapshot)
+                else:
+                    prompt = build_prompt(event)
+                target = ROUTES.get(event.get("chat_id"), {}).get("thread")
+                if prompt is None:
+                    db.execute("UPDATE inbox SET state=? WHERE id=?", ('archived' if context_seq is not None else 'ignored', mid)); db.commit(); continue
+                if chat_id == context_store.PILOT:
+                    if context_seq is None:
+                        db.execute("UPDATE inbox SET state='ignored' WHERE id=?",(mid,));db.commit();continue
+                    payload = json.loads(prompt.split('\n',1)[1])
+                    background.enqueue(db,'at:'+mid,'at',payload,context_seq,mid)
+                    db.execute("UPDATE inbox SET state='queued',event='{}',updated=? WHERE id=?",(time.time(),mid))
+                    context_store.delivered(db,chat_id,context_seq);db.commit()
+                    LOG.info('background at queued message_id=%s',mid)
+                    continue
+                # Mark before submitting. An ambiguous crash is never silently resent.
+                db.execute("UPDATE inbox SET state='submitting',updated=? WHERE id=?", (time.time(),mid)); db.commit()
+                output = run([CODEX, 'queue', '--thread', target, '--message', prompt], timeout=30)
+                if 'Queued message ' not in output:
+                    raise RuntimeError('queue acknowledgement missing')
+                db.execute("UPDATE inbox SET state='queued',event='{}',updated=? WHERE id=?", (time.time(),mid))
+                if context_seq is not None:
+                    context_store.delivered(db, chat_id, context_seq)
+                db.commit()
+                LOG.info('queued message_id=%s thread=%s', mid, target)
             except Exception as exc:
-                LOG.error('shadow needs attention error_type=%s',type(exc).__name__)
-            delay = shadow.next_wake_delay(db) if background.observation_enabled(db) else None
-            cap = 2.0 if group_config.WORKER_ONLY else 15.0
-            wait_sec = cap if delay is None else min(cap, max(0.05, delay))
-            WAKE_INBOX.wait(timeout=wait_sec)
-            continue
-        mid, raw, attempts = row
-        try:
-            event = json.loads(raw)
-            if event.get('chat_id') in group_config.DELEGATES:
-                delegate(event, group_config.DELEGATES[event['chat_id']])
-                db.execute("UPDATE inbox SET state='delegated',event='{}',updated=? WHERE id=?",(time.time(),mid));db.commit()
-                continue
-            context_seq = None
-            chat_id = event.get('chat_id')
-            if chat_id == context_store.PILOT:
-                msg = get_message(event['message_id'], chat_id)
-                sender = msg.get('sender') or {}
-                if sender.get('id') == event.get('sender_id') and sender.get('id') != BOT:
-                    packed = pack(msg)
-                    context_seq = context_store.archive(db, chat_id, packed)
-                    if context_seq is not None:
-                        shadow.observe(db, context_seq, mentions_bot(msg), text=packed.get('text'))
-                snapshot = context_store.context(db, chat_id, context_seq) if context_seq is not None else None
-                if snapshot is not None: snapshot['conversation'] = conversation_state.snapshot(db)
-                prompt = build_prompt(event, lambda mid: msg if mid == event['message_id'] else get_message(mid, chat_id), snapshot)
-            else:
-                prompt = build_prompt(event)
-            target = ROUTES.get(event.get("chat_id"), {}).get("thread")
-            if prompt is None:
-                db.execute("UPDATE inbox SET state=? WHERE id=?", ('archived' if context_seq is not None else 'ignored', mid)); db.commit(); continue
-            if chat_id == context_store.PILOT:
-                if context_seq is None:
-                    db.execute("UPDATE inbox SET state='ignored' WHERE id=?",(mid,));db.commit();continue
-                payload = json.loads(prompt.split('\n',1)[1])
-                background.enqueue(db,'at:'+mid,'at',payload,context_seq,mid)
-                db.execute("UPDATE inbox SET state='queued',event='{}',updated=? WHERE id=?",(time.time(),mid))
-                context_store.delivered(db,chat_id,context_seq);db.commit()
-                LOG.info('background at queued message_id=%s',mid)
-                continue
-            # Mark before submitting. An ambiguous crash is never silently resent.
-            db.execute("UPDATE inbox SET state='submitting',updated=? WHERE id=?", (time.time(),mid)); db.commit()
-            output = run([CODEX, 'queue', '--thread', target, '--message', prompt], timeout=30)
-            if 'Queued message ' not in output:
-                raise RuntimeError('queue acknowledgement missing')
-            db.execute("UPDATE inbox SET state='queued',event='{}',updated=? WHERE id=?", (time.time(),mid))
-            if context_seq is not None:
-                context_store.delivered(db, chat_id, context_seq)
-            db.commit()
-            LOG.info('queued message_id=%s thread=%s', mid, target)
-        except Exception as exc:
-            state = db.execute('SELECT state FROM inbox WHERE id=?',(mid,)).fetchone()[0]
-            if state == 'pending':
-                attempts += 1
-                db.execute('UPDATE inbox SET attempts=?,state=?,updated=? WHERE id=?', (attempts, 'failed' if attempts >= 5 else 'pending',time.time()+min(60,2**attempts),mid)); db.commit()
-            LOG.error('delivery needs attention message_id=%s error_type=%s state=%s', mid,type(exc).__name__,state)
-    db.close()
+                state = db.execute('SELECT state FROM inbox WHERE id=?',(mid,)).fetchone()[0]
+                if state == 'pending':
+                    attempts += 1
+                    db.execute('UPDATE inbox SET attempts=?,state=?,updated=? WHERE id=?', (attempts, 'failed' if attempts >= 5 else 'pending',time.time()+min(60,2**attempts),mid)); db.commit()
+                LOG.error('delivery needs attention message_id=%s error_type=%s state=%s', mid,type(exc).__name__,state)
+    finally:
+        db.close()
+
 
 def delegate(event, directory):
     # One event listener, durable idempotent delivery to isolated group workers.
@@ -235,7 +242,7 @@ def main():
     signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
     db = database()
     panel_server = background.start(STOP)
-    threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=worker_runtime.run,args=(STOP,worker,lambda:worker_runtime.recover_kind('inbox')), daemon=True).start()
     if group_config.WORKER_ONLY:
         LOG.info('group worker ready chat=%s port=%s',context_store.PILOT,group_config.PORT)
         STOP.wait()

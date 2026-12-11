@@ -37,6 +37,17 @@ def set_proactive(db,enabled):
     seq=db.execute('SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=?',(ctx.PILOT,)).fetchone()[0]
     db.execute('UPDATE resident_settings SET proactive=?,after_seq=?,revision=revision+1 WHERE id=1',(int(enabled),seq));db.commit()
 
+def has_followup(db, sent_at):
+    """Only explicit replies/mentions count; unrelated group traffic is not engagement."""
+    import bridge
+    sent=db.execute("SELECT s.mid FROM proactive_attempts p JOIN bg_sends s ON s.job=p.job WHERE p.kind='ambient' AND p.created=? AND s.state='sent'",(sent_at,)).fetchone()
+    if not sent or not sent[0]:return False
+    for row in db.execute("SELECT payload FROM context_messages WHERE chat=? AND CAST(json_extract(payload,'$.time') AS REAL)>? AND CAST(json_extract(payload,'$.time') AS REAL)<=?",(ctx.PILOT,sent_at*1000,(sent_at+300)*1000)):
+        msg=json.loads(row[0])
+        if msg.get('parent_id')==sent[0]:return True
+        if any(m.get('id') in (bridge.BOT,bridge.PROFILE) for m in msg.get('mentions',[])):return True
+    return False
+
 def gate(db,job,result,now=None):
     now=time.time() if now is None else now
     cfg=settings(db)
@@ -45,7 +56,8 @@ def gate(db,job,result,now=None):
     kind=result.get('participation','ambient')
     latest=db.execute('SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=?',(ctx.PILOT,)).fetchone()[0]
     if latest>job['through_seq']:
-        if kind!='direct' or latest-job['through_seq']>2 or now-job['created']>120:
+        fresh_count=db.execute('SELECT count(*) FROM context_messages WHERE chat=? AND seq>?',(ctx.PILOT,job['through_seq'])).fetchone()[0]
+        if kind!='direct' or fresh_count>2 or now-job['created']>120:
             return '有新消息，等待下一批重新判断'
     dt=datetime.datetime.fromtimestamp(now,BEIJING);quiet=dt.hour>=23 and dt.minute>=30 or dt.hour<6
     if quiet and kind not in ('direct','rest'):return '夜间仅回应直接交流或适度提醒休息'
@@ -63,10 +75,7 @@ def gate(db,job,result,now=None):
         if past:
             ignored=0
             for ts in past:
-                replied=db.execute(
-                    "SELECT 1 FROM context_messages WHERE chat=? AND CAST(json_extract(payload,'$.time') AS REAL)>? AND CAST(json_extract(payload,'$.time') AS REAL)<=? LIMIT 1",
-                    (ctx.PILOT,ts*1000,(ts+300)*1000),
-                ).fetchone()
+                replied=has_followup(db,ts)
                 if replied:break
                 ignored+=1
             cooldown=min(2400,600*(2**min(max(ignored-1,0),2)))

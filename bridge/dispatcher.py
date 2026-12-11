@@ -85,5 +85,5 @@ def dispatch(instructions, root, title='群聊工作交接', config=None):
     if backend == 'codex':
         return _dispatch_codex(instructions, root, cfg)
     if backend == 'antigravity':
-        return _dispatch_antigravity(instructions, root, cfg, title=title)
+        raise ValueError('Antigravity 工作交回协议尚未验收，暂不派发；请使用 codex')
     raise ValueError(f'未知的 dispatcher 后端: {backend}')

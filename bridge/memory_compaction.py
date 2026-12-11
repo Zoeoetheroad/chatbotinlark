@@ -79,7 +79,7 @@ def _extract_post_text(content):
                 if not isinstance(node, dict):
                     continue
                 tag = node.get('tag')
-                if tag == 'text':
+                if tag in ('text', 'md'):
                     line.append(node.get('text', ''))
                 elif tag == 'a':
                     line.append(node.get('text') or node.get('href') or '[链接]')
@@ -115,7 +115,7 @@ def readable_text(item):
     if mtype == 'post' and isinstance(content, dict):
         parsed = _extract_post_text(content)
         if parsed:
-            return parsed[:500]
+            return parsed if len(parsed)<=500 else parsed[:500]+'…(已截断)'
     if mtype == 'image':
         return '[图片]'
     if mtype == 'sticker':

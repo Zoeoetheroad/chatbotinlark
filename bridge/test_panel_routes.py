@@ -44,6 +44,11 @@ class PanelRoutes(unittest.TestCase):
         b.enqueue(db,'queued-target','at',{'text':'hi'},5,'om_3')
         db.commit()
         res=b.cleanup_records(db,'messages',keep=2)
+        self.assertEqual(res['deleted'],0)
+        self.assertTrue(res['retained_inflight'])
+        db.execute("UPDATE bg_jobs SET state='done',result=? WHERE key='queued-target'",(json.dumps({'action':'reply','sources':[3]}),))
+        db.commit()
+        res=b.cleanup_records(db,'messages',keep=2)
         self.assertEqual(res['deleted'],1) # only seq 1 deleted; 2 open_question, 3 queued job target, 4 & 5 kept
         remaining=[r[0] for r in db.execute('SELECT seq FROM context_messages ORDER BY seq')]
         self.assertEqual(remaining,[2,3,4,5])
@@ -74,5 +79,5 @@ class PanelRoutes(unittest.TestCase):
         self.assertEqual(len(resident.guidance(db)),1)
         self.assertEqual(b.cleanup_records(db,'jobs',keep=1)['deleted'],1) # only j_old deleted; j_unconf protected, j_new kept
         left_jobs={r[0] for r in db.execute("SELECT id FROM bg_jobs WHERE kind!='operator' AND state IN ('done','error')")}
-        self.assertEqual(left_jobs,{j_unconf,j_new})
+        self.assertEqual(left_jobs,{j_unconf,j_new,1}) # pending reply remains protected
         db.close()

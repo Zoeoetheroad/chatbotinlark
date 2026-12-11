@@ -77,15 +77,18 @@ def bootstrap(work):
 def worker(stop):
     import background as b
     db=b.connect()
-    while not stop.wait(.5):
-        row=db.execute("SELECT * FROM work_items WHERE status='opening' ORDER BY id LIMIT 1").fetchone()
-        if not row:continue
-        try:
-            thread=bootstrap(dict(row))
-            db.execute("UPDATE work_items SET status='active',thread=?,updated=? WHERE id=?",(thread,time.time(),row['id']));db.commit()
-        except Exception as exc:
-            db.execute("UPDATE work_items SET status='error',error=?,updated=? WHERE id=?",(str(exc)[:200],time.time(),row['id']));db.commit()
-    db.close()
+    try:
+        while not stop.wait(.5):
+            row=db.execute("SELECT * FROM work_items WHERE status='opening' ORDER BY id LIMIT 1").fetchone()
+            if not row:continue
+            try:
+                thread=bootstrap(dict(row))
+                db.execute("UPDATE work_items SET status='active',thread=?,updated=? WHERE id=?",(thread,time.time(),row['id']));db.commit()
+            except Exception as exc:
+                db.execute("UPDATE work_items SET status='error',error=?,updated=? WHERE id=?",(str(exc)[:200],time.time(),row['id']));db.commit()
+    finally:
+        db.close()
+
 
 def validate_result(data):
     if not isinstance(data,dict) or set(data)!={'summary','links','followups','lessons','publish'}:raise ValueError('结果字段不完整')

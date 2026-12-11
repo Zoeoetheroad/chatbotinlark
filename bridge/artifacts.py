@@ -38,7 +38,10 @@ def propose(db,job,data):
     if art is None or job['kind'] not in ('at','shadow','operator'):return
     # An unchanged topic yields one draft, never one external object per batch.
     key=hashlib.sha256((art['kind']+'\0'+art['title']+'\0'+art['assignee']).encode()).hexdigest()
-    old=db.execute('SELECT id,status FROM artifacts WHERE dedupe=?',(key,)).fetchone()
+    scope='private' if job['kind']=='operator' else 'group'
+    scoped_key=scope+':'+key
+    old=db.execute("SELECT a.id,a.status FROM artifacts a JOIN bg_jobs j ON j.id=a.job WHERE a.dedupe IN (?,?) AND (j.kind='operator')=?",(scoped_key,key,int(scope=='private'))).fetchone()
+    key=scoped_key
     if old:
         if old['status']=='draft':db.execute('UPDATE artifacts SET body=?,due=?,updated=? WHERE id=?',(art['body'],art['due'],time.time(),old['id']))
         return
@@ -230,15 +233,17 @@ def daily_check_cutoff(now=None):
 def worker(stop):
     import background as b
     db=b.connect()
-    while not stop.wait(1):
-        row=db.execute("SELECT id FROM artifacts WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
-        if row:execute(db,row[0])
-        pending=db.execute("SELECT id FROM artifacts WHERE (status='created' AND remote_id IS NOT NULL OR status='share_unconfirmed' AND share_mid IS NOT NULL) AND coalesce(checked,0)<? ORDER BY checked LIMIT 1",(time.time()-60,)).fetchone()
-        if pending:reconcile(db,pending[0])
-        cutoff=daily_check_cutoff()
-        tracked=None if cutoff is None else db.execute("SELECT id FROM artifacts WHERE kind='task' AND remote_id IS NOT NULL AND status IN ('verified','shared') AND coalesce(task_state,'')!='done' AND coalesce(checked,0)<? ORDER BY checked LIMIT 1",(cutoff,)).fetchone()
-        if tracked:
-            try:refresh_task(db,tracked[0])
-            except Exception as exc:
-                db.execute('UPDATE artifacts SET checked=?,error=? WHERE id=?',(time.time(),str(exc)[:250],tracked[0]));db.commit()
-    db.close()
+    try:
+        while not stop.wait(1):
+            row=db.execute("SELECT id FROM artifacts WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+            if row:execute(db,row[0])
+            pending=db.execute("SELECT id FROM artifacts WHERE (status='created' AND remote_id IS NOT NULL OR status='share_unconfirmed' AND share_mid IS NOT NULL) AND coalesce(checked,0)<? ORDER BY checked LIMIT 1",(time.time()-60,)).fetchone()
+            if pending:reconcile(db,pending[0])
+            cutoff=daily_check_cutoff()
+            tracked=None if cutoff is None else db.execute("SELECT id FROM artifacts WHERE kind='task' AND remote_id IS NOT NULL AND status IN ('verified','shared') AND coalesce(task_state,'')!='done' AND coalesce(checked,0)<? ORDER BY checked LIMIT 1",(cutoff,)).fetchone()
+            if tracked:
+                try:refresh_task(db,tracked[0])
+                except Exception as exc:
+                    db.execute('UPDATE artifacts SET checked=?,error=? WHERE id=?',(time.time(),str(exc)[:250],tracked[0]));db.commit()
+    finally:
+        db.close()

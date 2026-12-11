@@ -13,6 +13,7 @@ import group_config
 import auto_tasks
 import memory_compaction
 import runner
+import worker_runtime
 import usage_monitor
 BASE=pathlib.Path(__file__).resolve().parent
 PORT=group_config.PORT
@@ -67,8 +68,11 @@ def claim(db):
         paused=db.execute('SELECT paused FROM bg_control WHERE id=1').fetchone()[0]
         row=db.execute("SELECT * FROM bg_jobs WHERE state='queued' AND (?=0 OR kind IN ('operator','probe')) ORDER BY CASE kind WHEN 'at' THEN 0 WHEN 'operator' THEN 1 ELSE 2 END,id LIMIT 1",(paused,)).fetchone()
         if row:db.execute("UPDATE bg_jobs SET state='running',updated=? WHERE id=?",(time.time(),row['id']))
+        db.commit()
         return dict(row) if row else None
-    finally:db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 def compact_material(data):
     """Deduplicate identical message objects, preserving distinct previews and metadata."""
@@ -96,6 +100,8 @@ def build_conversation(db,job):
     payload=json.loads(job['payload'])
     # The stored envelope's conversation snapshot can be stale; use the bounded one.
     payload.pop('conversation',None)
+    # Legacy envelopes labelled all prior drafts "not sent". Do not reuse that stale claim.
+    payload.pop('previous_decisions_not_sent',None)
     now_dt=datetime.datetime.now(resident.BEIJING)
     instructions=('你是「'+group_config.NAME+'」里的平级同事（飞书群后台）。'
                   '说话和判断以完整 SOUL 为底色，结合本群背景与后台有效规则，最终只输出符合 schema 的 JSON。'
@@ -256,46 +262,50 @@ def normalize_answered_roots(db,job,data):
 
 def worker(stop):
     db=connect()
-    while not stop.is_set():
-        WAKE_WORKER.clear()
-        try:
-            job=claim(db)
-        except sqlite3.OperationalError:
-            stop.wait(1)
-            continue
-        if not job:
-            WAKE_WORKER.wait(timeout=15)
-            continue
-        try:
-            system_prompt,turns,rev=build_conversation(db,job)
-            flat=runner.render_flat_prompt(system_prompt,turns)
-            data,usage=usage_monitor.measured(db,job['id'],flat,lambda:run_model(system_prompt,stop,messages=turns))
-            normalize_answered_roots(db,job,data)
-            validate(db,job,data)
-            if rev!=resident.revision(db):raise RuntimeError('运行期间规则更新，请重新生成；未发送')
-            if job['kind'] in ('at','shadow'):state.save_questions(db,data['questions'])
-            db.execute("UPDATE bg_jobs SET state='done',result=?,revision=?,usage=?,updated=? WHERE id=?",(json.dumps(data,ensure_ascii=False),rev,json.dumps(usage),time.time(),job['id']))
-            if job['batch']:
-                summary={k:data[k] for k in ('action','reason','draft','sources','questions')}
-                summary['rules_revision']=rev
-                db.execute("UPDATE shadow_batches SET state='done',result=? WHERE id=?",(json.dumps(summary,ensure_ascii=False),job['batch']))
-                db.execute('UPDATE shadow_state SET cursor=max(cursor,?) WHERE id=1',(job['through_seq'],))
-            artifacts.propose(db,job,data)
-            auto_tasks.propose(db,job,data,rev)
-            if data.get('artifact') is None and not data.get('tasks'):workitems.propose(db,job,data)
-            db.commit()
-            if job['kind'] in ('at','shadow') and data['action'] in ('reply','needs_owner') and not data.get('tasks'):
-                send(db,job['id'])
-            # Event-boundary check: wake compaction thread only when active window reaches high watermark.
-            if memory_compaction.compaction_candidate(db):
-                WAKE_COMPACT.set()
-        except Exception as exc:
-            db.rollback()
-            # A generation error must not stop normal @ forever. Keep a visible failure, no blind retry.
-            db.execute("UPDATE bg_jobs SET state=CASE WHEN result IS NULL THEN 'error' ELSE state END,error=?,updated=? WHERE id=?",(str(exc)[:250],time.time(),job['id']))
-            if job['batch']:db.execute("UPDATE shadow_batches SET state='error' WHERE id=? AND state!='done'",(job['batch'],))
-            db.commit()
-    db.close()
+    try:
+        while not stop.is_set():
+            WAKE_WORKER.clear()
+            try:
+                job=claim(db)
+            except sqlite3.OperationalError:
+                db.rollback()
+                stop.wait(1)
+                continue
+            if not job:
+                WAKE_WORKER.wait(timeout=15)
+                continue
+            try:
+                system_prompt,turns,rev=build_conversation(db,job)
+                flat=runner.render_flat_prompt(system_prompt,turns)
+                data,usage=usage_monitor.measured(db,job['id'],flat,lambda:run_model(system_prompt,stop,messages=turns))
+                normalize_answered_roots(db,job,data)
+                validate(db,job,data)
+                if rev!=resident.revision(db):raise RuntimeError('运行期间规则更新，请重新生成；未发送')
+                if job['kind'] in ('at','shadow'):state.save_questions(db,data['questions'])
+                db.execute("UPDATE bg_jobs SET state='done',result=?,revision=?,usage=?,updated=? WHERE id=?",(json.dumps(data,ensure_ascii=False),rev,json.dumps(usage),time.time(),job['id']))
+                if job['batch']:
+                    summary={k:data[k] for k in ('action','reason','draft','sources','questions')}
+                    summary['rules_revision']=rev
+                    db.execute("UPDATE shadow_batches SET state='done',result=? WHERE id=?",(json.dumps(summary,ensure_ascii=False),job['batch']))
+                    db.execute('UPDATE shadow_state SET cursor=max(cursor,?) WHERE id=1',(job['through_seq'],))
+                artifacts.propose(db,job,data)
+                auto_tasks.propose(db,job,data,rev)
+                if data.get('artifact') is None and not data.get('tasks'):workitems.propose(db,job,data)
+                db.commit()
+                if job['kind'] in ('at','shadow') and data['action'] in ('reply','needs_owner') and not data.get('tasks'):
+                    send(db,job['id'])
+                # Event-boundary check: wake compaction thread only when active window reaches high watermark.
+                if memory_compaction.compaction_candidate(db):
+                    WAKE_COMPACT.set()
+            except Exception as exc:
+                db.rollback()
+                # A generation error must not stop normal @ forever. Keep a visible failure, no blind retry.
+                db.execute("UPDATE bg_jobs SET state=CASE WHEN result IS NULL THEN 'error' ELSE state END,error=?,updated=? WHERE id=?",(str(exc)[:250],time.time(),job['id']))
+                if job['batch']:db.execute("UPDATE shadow_batches SET state='error' WHERE id=? AND state!='done'",(job['batch'],))
+                db.commit()
+    finally:
+        db.close()
+
 
 def public_state(db):
     jobs=[]
@@ -364,6 +374,7 @@ def cleanup_records(db,target,keep=20):
             rows=db.execute("SELECT id FROM bg_jobs WHERE kind!='operator' AND state IN ('done','error') ORDER BY id DESC").fetchall()
             candidates=[r[0] for r in rows[keep:]]
             protected={r[0] for r in db.execute('SELECT job FROM bg_sends')}
+            protected|={r[0] for r in db.execute("SELECT id FROM bg_jobs WHERE kind IN ('at','shadow') AND state='done' AND json_extract(result,'$.action') IN ('reply','needs_owner')")}
             protected|={r[0] for r in db.execute('SELECT source_job FROM work_items WHERE source_job IS NOT NULL')}
             protected|={r[0] for r in db.execute('SELECT result_job FROM work_items WHERE result_job IS NOT NULL')}
             protected|={r[0] for r in db.execute('SELECT job FROM artifacts WHERE job IS NOT NULL')}
@@ -381,6 +392,11 @@ def cleanup_records(db,target,keep=20):
             db.commit()
             return {'deleted':len(victim)}
         if target=='messages':
+            # Generation and sending span transactions. Refuse collection during these leases.
+            busy=db.execute("SELECT 1 FROM bg_jobs WHERE state IN ('queued','running') AND kind!='compact' LIMIT 1").fetchone()
+            if busy:
+                db.commit()
+                return {'deleted':0,'retained_inflight':True}
             # Only messages already summarized into rolling memory (<= summary_through_seq) are eligible.
             watermark=memory_compaction.state(db)['summary_through_seq']
             rows=db.execute('SELECT seq,mid FROM context_messages WHERE chat=? ORDER BY seq DESC',(ctx.PILOT,)).fetchall()
@@ -389,9 +405,23 @@ def cleanup_records(db,target,keep=20):
             protected_seqs|={r[0] for r in db.execute('SELECT seq FROM shadow_pending')}
             protected_mids={r[0] for r in db.execute("SELECT target FROM bg_jobs WHERE state IN ('queued','running') AND target IS NOT NULL")}
             protected_mids|={r[0] for r in db.execute("SELECT j.target FROM bg_sends s JOIN bg_jobs j ON j.id=s.job WHERE s.state IN ('sending','unconfirmed') AND j.target IS NOT NULL")}
+            # Preserve both trigger and actual reply target, plus every source of a pending reply.
+            for j in db.execute("SELECT target,result FROM bg_jobs WHERE kind IN ('at','shadow') AND state='done' AND json_extract(result,'$.action') IN ('reply','needs_owner')"):
+                if j['target']:protected_mids.add(j['target'])
+                result=json.loads(j['result'])
+                protected_seqs.update(result.get('sources',[]))
+                if type(result.get('reply_to_seq'))==int:protected_seqs.add(result['reply_to_seq'])
+            # Confirmed receipt provenance remains usable after archive cleanup.
+            protected_mids|={r[0] for r in db.execute("SELECT reply_to FROM send_receipts WHERE reply_to!=''")}
+            for a in db.execute("SELECT evidence FROM artifacts WHERE evidence IS NOT NULL AND status NOT IN ('shared','verified')"):
+                protected_seqs.update(x['seq'] for x in json.loads(a[0]))
             for r in db.execute("SELECT j.result FROM work_items w JOIN bg_jobs j ON j.id=w.source_job WHERE w.status IN ('proposed','opening','active') AND j.result IS NOT NULL"):
-                try:protected_seqs.update(json.loads(r[0]).get('sources',[]))
+                try:
+                    result=json.loads(r[0])
+                    protected_seqs.update(result.get('sources',[]))
+                    protected_seqs.update(q['root_seq'] for q in result.get('questions',[]))
                 except (ValueError,TypeError):pass
+            protected_mids|={r[0] for r in db.execute("SELECT j.target FROM work_items w JOIN bg_jobs j ON j.id=w.source_job WHERE w.status IN ('proposed','opening','active') AND j.target IS NOT NULL")}
             victim=[seq for seq,mid in rows if seq<=watermark and seq not in keep_set and seq not in protected_seqs and mid not in protected_mids]
             for seq in victim:
                 db.execute('DELETE FROM context_messages WHERE chat=? AND seq=?',(ctx.PILOT,seq))
@@ -502,15 +532,15 @@ def start(stop):
     with connect() as db:
         setup(db)
         db.execute("UPDATE bg_jobs SET state='error',error='后台重启中断；未自动重试',updated=? WHERE state='running'",(time.time(),))
-        db.execute("UPDATE shadow_batches SET state='error' WHERE state IN ('submitting','queued')")
         db.execute("UPDATE bg_sends SET state='unconfirmed' WHERE state='sending'");db.commit()
         db.execute("UPDATE work_items SET status='error',error='创建时后台重启，请核查已有会话，未自动重试' WHERE status='opening'");db.commit()
         db.execute("UPDATE artifacts SET status='unconfirmed',error='执行期间服务重启，需核查，未自动重试' WHERE status='creating'")
         db.execute("UPDATE artifacts SET status='share_unconfirmed',error='发布期间服务重启，需核查，未自动重试' WHERE status='sharing'");db.commit()
+    with connect() as db:shadow.recover(db)
     server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
     threading.Thread(target=server.serve_forever,daemon=True).start()
-    threading.Thread(target=worker,args=(stop,),daemon=True).start()
+    threading.Thread(target=worker_runtime.run,args=(stop,lambda:worker(stop),lambda:worker_runtime.recover_kind('generation')),daemon=True).start()
     threading.Thread(target=compaction_worker,args=(stop,),daemon=True).start()
-    threading.Thread(target=artifacts.worker,args=(stop,),daemon=True).start()
-    threading.Thread(target=workitems.worker,args=(stop,),daemon=True).start()
+    threading.Thread(target=worker_runtime.run,args=(stop,lambda:artifacts.worker(stop),lambda:worker_runtime.recover_kind('artifacts')),daemon=True).start()
+    threading.Thread(target=worker_runtime.run,args=(stop,lambda:workitems.worker(stop),lambda:worker_runtime.recover_kind('work')),daemon=True).start()
     return server
