@@ -27,6 +27,25 @@ class ResidentTests(unittest.TestCase):
         j=self.new_job()
         r.record_attempt(self.db,j,dict(self.result(),participation='direct'),self.now()-30)
         self.assertIsNone(r.gate(self.db,j,dict(self.result(),participation='ambient'),self.now()))
+    def test_ambient_hourly_cap_backoff_and_two_person_block(self):
+        j=self.new_job();now=self.now();amb=dict(self.result(),participation='ambient')
+        # Hourly cap of 2 ambient replies.
+        r.record_attempt(self.db,dict(j,id=101),amb,now-2500)
+        r.record_attempt(self.db,dict(j,id=102),amb,now-1300)
+        self.assertIn('上限',r.gate(self.db,j,amb,now))
+        # Backoff when previous 2 ambient replies got no follow-up: cooldown doubles to 1200s.
+        self.db.execute('DELETE FROM proactive_attempts')
+        r.record_attempt(self.db,dict(j,id=103),amb,now-5000)
+        r.record_attempt(self.db,dict(j,id=104),amb,now-900)
+        self.assertIn('冷却',r.gate(self.db,j,amb,now))
+        # Two-person back-and-forth blocks ambient.
+        self.db.execute('DELETE FROM proactive_attempts')
+        start=self.db.execute('SELECT enabled_ms FROM context_settings').fetchone()[0]
+        seq=2
+        for idx,who in enumerate(['ou_a','ou_b','ou_a','ou_b']):
+            seq=c.archive(self.db,c.PILOT,dict(id=f'om_ab_{idx}',sender=who,sender_type='user',time=str(start+idx*10000),type='text',text='来回聊'))
+        j2=dict(j,through_seq=seq)
+        self.assertIn('两人',r.gate(self.db,j2,amb,now))
     def test_new_messages_cancel_stale_candidate(self):
         j=self.new_job()
         start=self.db.execute('SELECT enabled_ms FROM context_settings').fetchone()[0]

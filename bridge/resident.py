@@ -51,10 +51,35 @@ def gate(db,job,result,now=None):
     if quiet and kind not in ('direct','rest'):return '夜间仅回应直接交流或适度提醒休息'
     night=(dt.date()-datetime.timedelta(days=1) if dt.hour<6 else dt.date()).isoformat()
     if kind=='rest' and (not quiet or db.execute('SELECT 1 FROM proactive_attempts WHERE kind=? AND night=?',('rest',night)).fetchone()):return '本夜已提醒或不在夜间'
-    if kind in ('direct','ambient'):
-        last=db.execute('SELECT max(created) FROM proactive_attempts WHERE kind=?',(kind,)).fetchone()[0]
-        cooldown=20 if kind=='direct' else 600
-        if last is not None and now-last<cooldown:return '主动发言冷却中'
+    if kind=='direct':
+        last=db.execute("SELECT max(created) FROM proactive_attempts WHERE kind='direct'").fetchone()[0]
+        if last is not None and now-last<20:return '主动发言冷却中'
+    elif kind=='ambient':
+        # Hourly cap: at most 2 ambient interjections per hour.
+        recent_ambient=[r[0] for r in db.execute("SELECT created FROM proactive_attempts WHERE kind='ambient' AND created>? ORDER BY created DESC",(now-3600,))]
+        if len(recent_ambient)>=2:return '主动插话已达每小时上限'
+        # Backoff when previous ambient interjections got no follow-up within 5 minutes (10m -> 20m -> 40m).
+        past=[r[0] for r in db.execute("SELECT created FROM proactive_attempts WHERE kind='ambient' ORDER BY created DESC LIMIT 3")]
+        if past:
+            ignored=0
+            for ts in past:
+                replied=db.execute(
+                    "SELECT 1 FROM context_messages WHERE chat=? AND CAST(json_extract(payload,'$.time') AS REAL)>? AND CAST(json_extract(payload,'$.time') AS REAL)<=? LIMIT 1",
+                    (ctx.PILOT,ts*1000,(ts+300)*1000),
+                ).fetchone()
+                if replied:break
+                ignored+=1
+            cooldown=min(2400,600*(2**min(max(ignored-1,0),2)))
+            if now-past[0]<cooldown:return '主动发言冷却中'
+        # Don't interrupt a tight two-person back-and-forth exchange.
+        last4=db.execute('SELECT payload FROM context_messages WHERE chat=? AND seq<=? ORDER BY seq DESC LIMIT 4',(ctx.PILOT,job['through_seq'])).fetchall()
+        if len(last4)==4:
+            msgs=[json.loads(r[0]) for r in reversed(last4)]
+            senders=[m.get('sender') for m in msgs]
+            try:span=(int(msgs[-1].get('time') or 0)-int(msgs[0].get('time') or 0))/1000
+            except (ValueError,TypeError):span=9999
+            if len(set(senders))==2 and senders[0]==senders[2] and senders[1]==senders[3] and 0<=span<=300:
+                return '两人连续对话中，不插话'
     return None
 
 def record_attempt(db,job,result,now=None):

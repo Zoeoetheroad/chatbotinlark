@@ -5,7 +5,7 @@ import time
 import context_store as c
 import conversation_state as state
 
-LOW_SIGNAL_RE = re.compile(r'^(?:收到|好的|好滴|好哒|行|嗯+|哦+|ok|okay|\+1|1|👌|👍|🙏|👏|哈哈+|嘿嘿+|好的呢|了解|明白|谢谢|辛苦了?)[\s!！。.~～]*$', re.I)
+LOW_SIGNAL_RE = re.compile(r'^(?:收到|好的|好滴|好哒|好嘞|行|嗯+|哦+|ok+|okay|\+1|1|👌|👍|🙏|👏|哈哈+|嘿嘿+|h{2,}|好的呢|了解|明白|谢谢|谢啦|感谢|辛苦了?|\[[^\[\]\s]{1,4}\])[\s!！。.~～]*$', re.I)
 
 
 def is_hot_window(db, now=None):

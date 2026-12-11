@@ -99,7 +99,8 @@ def build_conversation(db,job):
     now_dt=datetime.datetime.now(resident.BEIJING)
     instructions=('你是「'+group_config.NAME+'」里的平级同事（飞书群后台）。'
                   '说话和判断以完整 SOUL 为底色，结合本群背景与后台有效规则，最终只输出符合 schema 的 JSON。'
-                  'draft 是直接发进群（或管理页私聊）的话，按 SOUL 说人话；reason 留给后台看。')
+                  'draft 是直接发进群（或管理页私聊）的话，像同事随手打的字：短、准、不演，按 SOUL 说人话；reason 留给后台看。'
+                  '主动场合没什么非说不可的，silence 本身就是好回答。')
     # Segment 1 (low-frequency stable group metadata, deterministic key order for prefix caching).
     stable_group={
         'group':{'id':ctx.PILOT,'name':group_config.NAME},

@@ -59,3 +59,11 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(data['recent_context'][0]['archive_seq'],first)
         self.assertEqual(data['previous_decisions_not_sent'][0]['sent_to_group'],False)
         self.assertEqual(len(data['messages']),1)
+
+class LowSignalTests(unittest.TestCase):
+    def test_acknowledgements_and_feishu_emoji_skip_cold_wake(self):
+        for text in ['收到','好嘞～','okk','hhhh','谢啦！','[赞]','[OK]','哈哈哈']:
+            self.assertTrue(s.is_low_signal(text),text)
+    def test_substantive_short_text_still_wakes(self):
+        for text in ['你怎么看','明天交吗','[赞]不对','好的但是','笑死我了吧这个需求']:
+            self.assertFalse(s.is_low_signal(text),text)
