@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>群聊助手 · 管理</title>
+<style>
+:root{font:15px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#26352f;background:#fafbf8}*{box-sizing:border-box}body{margin:0}header{max-width:900px;margin:auto;padding:24px 28px 16px;display:flex;align-items:center;justify-content:space-between;gap:20px}h1{font-size:20px;margin:0}nav{display:flex;gap:8px}button{font:inherit;border:1px solid transparent;background:transparent;color:#526158;padding:10px 16px;border-radius:8px;cursor:pointer}button[aria-selected=true]{background:#e6ecdf;color:#26352f}button:hover{border-color:#9baa9f}button:focus-visible,a:focus-visible{outline:2px solid #284e40;outline-offset:3px}iframe{display:block;border:0;width:100%;height:calc(100dvh - 91px)}iframe[hidden]{display:none}.help{position:fixed;right:20px;bottom:10px;font-size:12px;color:#526158;background:#fafbf8;padding:5px}a{color:inherit;text-underline-offset:3px}::selection{background:#d4e4d6}@media(max-width:600px){header{padding:16px;align-items:flex-start;flex-direction:column;gap:12px}iframe{height:calc(100dvh - 126px)}nav{width:100%}nav button{flex:1}}
+</style>
+<header><h1>群聊助手</h1><nav role="tablist" aria-label="选择群聊"><button role="tab" id="support-tab" aria-controls="support" aria-selected="true">项目支持组</button><button role="tab" id="automation-tab" aria-controls="automation" aria-selected="false" tabindex="-1">自动化</button></nav></header>
+<iframe id="support" title="项目支持组管理" role="tabpanel" aria-labelledby="support-tab" src="/panel"></iframe>
+<iframe id="automation" title="自动化群管理" role="tabpanel" aria-labelledby="automation-tab" hidden></iframe>
+<div class="help"><a id="retry" href="#">重新连接</a></div>
+<script>
+const groups=['support','automation'];let active='support';
+function select(id){if(!groups.includes(id))id='support';active=id;for(const g of groups){const on=g===id,b=document.getElementById(g+'-tab'),f=document.getElementById(g);b.setAttribute('aria-selected',String(on));b.tabIndex=on?0:-1;f.hidden=!on;if(on&&!f.getAttribute('src'))f.src='http://127.0.0.1:18747/panel';}history.replaceState(null,'','#'+id);}
+for(const id of groups){const b=document.getElementById(id+'-tab');b.onclick=()=>select(id);b.onkeydown=e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const next=e.key==='Home'?'support':e.key==='End'?'automation':groups[1-groups.indexOf(id)];select(next);document.getElementById(next+'-tab').focus();}};}
+document.getElementById('retry').onclick=e=>{e.preventDefault();const f=document.getElementById(active);if(confirm('重新连接会清空这个群尚未发送的输入，继续？'))f.src=f.getAttribute('src');};
+addEventListener('hashchange',()=>select(location.hash.slice(1)));select(location.hash.slice(1));
+</script></html>

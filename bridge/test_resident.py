@@ -1,0 +1,76 @@
+import unittest,json,datetime
+from unittest.mock import patch
+import test_background as tb
+import resident as r
+import context_store as c
+import background as b
+import artifacts as a
+
+class ResidentTests(unittest.TestCase):
+    setUp=tb.BackgroundTests.setUp;tearDown=tb.BackgroundTests.tearDown
+    job=tb.BackgroundTests.job;result=tb.BackgroundTests.result;done=tb.BackgroundTests.done
+    def new_job(self):
+        r.set_proactive(self.db,True)
+        start=self.db.execute('SELECT enabled_ms FROM context_settings').fetchone()[0]
+        c.archive(self.db,c.PILOT,dict(id='om_new',sender='ou_test',sender_type='user',time=str(start),type='text',text='理我一下'))
+        j=self.job('shadow');j['through_seq']=2;j['created']=self.now();return j
+    def now(self):return datetime.datetime(2026,12,11,12,tzinfo=r.BEIJING).timestamp()
+    def test_old_messages_do_not_publish_after_enable(self):
+        j=self.job('shadow');r.set_proactive(self.db,True)
+        self.assertIsNotNone(r.gate(self.db,j,self.result(),self.now()))
+    def test_cooldown_and_explicit_address(self):
+        j=self.new_job();data=self.result();data['participation']='ambient'
+        self.assertIsNone(r.gate(self.db,j,data,self.now()));r.record_attempt(self.db,j,data,self.now()-60)
+        self.assertIsNotNone(r.gate(self.db,j,data,self.now()))
+        data['participation']='direct';self.assertIsNone(r.gate(self.db,j,data,self.now()))
+    def test_direct_attempt_does_not_lock_ambient_cooldown(self):
+        j=self.new_job()
+        r.record_attempt(self.db,j,dict(self.result(),participation='direct'),self.now()-30)
+        self.assertIsNone(r.gate(self.db,j,dict(self.result(),participation='ambient'),self.now()))
+    def test_new_messages_cancel_stale_candidate(self):
+        j=self.new_job();j['through_seq']=1
+        self.assertIsNotNone(r.gate(self.db,j,self.result(),self.now()))
+    def test_rest_reminder_once_per_night(self):
+        j=self.new_job();now=datetime.datetime(2026,12,11,23,45,tzinfo=r.BEIJING).timestamp();j['created']=now
+        data=self.result();data['participation']='rest'
+        self.assertIsNone(r.gate(self.db,j,data,now));r.record_attempt(self.db,j,data,now)
+        j['created']=now+1800;self.assertIsNotNone(r.gate(self.db,j,data,now+1800))
+    def test_guidance_persists_and_invalidates_old_generation(self):
+        j=self.done();old=r.revision(self.db);r.add_guidance(self.db,'先听完整个话题再回应')
+        self.assertNotEqual(old,r.revision(self.db));r.setup(self.db)
+        self.assertEqual(len(r.guidance(self.db)),1)
+        with self.assertRaises(ValueError):b.send(self.db,j['id'])
+        r.disable_guidance(self.db,r.guidance(self.db)[0]['id']);self.assertEqual(r.guidance(self.db),[])
+    def artifact(self,kind='task'):
+        return dict(kind=kind,title='自检任务',body='已确认：进行自检\n待确认：无',assignee=list(a.PEOPLE)[0] if kind=='task' else '',due='')
+    def draft(self,kind='task'):
+        j=self.job('operator');data=self.result();data['artifact']=self.artifact(kind);a.propose(self.db,j,data);self.db.commit()
+        return self.db.execute('SELECT id FROM artifacts').fetchone()[0]
+    def test_artifact_needs_review_and_dedup(self):
+        ident=self.draft();a.propose(self.db,self.job('operator'),dict(self.result(),artifact=self.artifact()));self.db.commit()
+        self.assertEqual(len(a.snapshot(self.db)),1)
+        with patch.object(a,'create') as create:a.execute(self.db,ident);create.assert_not_called()
+        a.approve(self.db,ident,False)
+        with self.assertRaises(ValueError):a.approve(self.db,ident,False)
+    def test_unknown_assignee_and_invalid_date_rejected(self):
+        data=self.artifact();data['assignee']='ou_intruder'
+        with self.assertRaises(ValueError):a.validate(data)
+        data=self.artifact();data['due']='tomorrow'
+        with self.assertRaises(ValueError):a.validate(data)
+    def test_create_verify_and_no_publication_without_confirmation(self):
+        ident=self.draft();a.approve(self.db,ident,False)
+        with patch.object(a,'create',return_value=('guid','https://example.com/task')),patch.object(a,'verify',return_value='todo'),patch.object(a,'publish') as pub:
+            a.execute(self.db,ident);pub.assert_not_called()
+        self.assertEqual(a.snapshot(self.db)[0]['status'],'verified')
+    def test_create_ambiguity_does_not_retry(self):
+        ident=self.draft();a.approve(self.db,ident,False)
+        with patch.object(a,'create',side_effect=TimeoutError('timeout')) as create:
+            a.execute(self.db,ident);a.execute(self.db,ident);self.assertEqual(create.call_count,1)
+        self.assertEqual(a.snapshot(self.db)[0]['status'],'unconfirmed')
+    def test_pause_stops_artifact_execution(self):
+        ident=self.draft();a.approve(self.db,ident,True);self.db.execute('UPDATE bg_control SET paused=1');self.db.commit()
+        with patch.object(a,'create') as create:a.execute(self.db,ident);create.assert_not_called()
+    def test_xml_content_escaped(self):
+        self.assertIn('&lt;script&gt;',a.xml(dict(title='test',body='<script>')))
+
+if __name__=='__main__':unittest.main()

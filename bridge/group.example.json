@@ -1,0 +1,20 @@
+{
+  "chat": "oc_example_chat",
+  "name": "示例群",
+  "port": 18746,
+  "owner_id": "ou_example_owner",
+  "bot_id": "ou_example_bot",
+  "profile": "cli_example_profile",
+  "people": {
+    "ou_example_owner": "管理员"
+  },
+  "aliases": {},
+  "routes": {
+    "oc_example_chat": {
+      "name": "示例群",
+      "thread": "OPTIONAL_DESKTOP_THREAD"
+    }
+  },
+  "background": "docs/项目支持组/后台背景.md",
+  "soul": "docs/SOUL.example.md"
+}
