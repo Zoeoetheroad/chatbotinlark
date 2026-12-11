@@ -1,8 +1,27 @@
 """Persistent dry-run participation scheduler. Never calls Feishu write APIs."""
 import json
+import re
 import time
 import context_store as c
 import conversation_state as state
+
+LOW_SIGNAL_RE = re.compile(r'^(?:收到|好的|好滴|好哒|行|嗯+|哦+|ok|okay|\+1|1|👌|👍|🙏|👏|哈哈+|嘿嘿+|好的呢|了解|明白|谢谢|辛苦了?)[\s!！。.~～]*$', re.I)
+
+
+def is_hot_window(db, now=None):
+    now = time.time() if now is None else now
+    last_bot = db.execute('SELECT max(confirmed) FROM send_receipts').fetchone()[0]
+    return last_bot is not None and 0 <= now - last_bot <= HOT_WINDOW
+
+
+def is_low_signal(text):
+    """Pure acknowledgements or single emoji outside hot chat don't need a cold model wake-up."""
+    if not isinstance(text, str):
+        return False
+    cleaned = text.strip()
+    if not cleaned or len(cleaned) > 6:
+        return False
+    return bool(LOW_SIGNAL_RE.match(cleaned))
 
 
 def setup(db):
@@ -17,15 +36,35 @@ def setup(db):
     db.execute('INSERT OR IGNORE INTO shadow_state VALUES (1,?)',(maximum,));db.commit()
 
 
-def observe(db, seq, mentioned, now=None):
+def observe(db, seq, mentioned, now=None, text=None):
     now=time.time() if now is None else now
     if mentioned:
         # @ already requests a regular answer; don't also propose a proactive answer.
         db.execute('DELETE FROM shadow_pending WHERE seq<=?',(seq,))
         db.execute('UPDATE shadow_state SET cursor=max(cursor,?) WHERE id=1',(seq,))
     elif seq>db.execute('SELECT cursor FROM shadow_state WHERE id=1').fetchone()[0]:
+        if text is not None and is_low_signal(text) and not is_hot_window(db, now):
+            # Archive keeps the message for later context, but skip waking the model for a cold "收到/👌".
+            return
         db.execute('INSERT OR IGNORE INTO shadow_pending VALUES (?,?)',(seq,now))
     db.commit()
+
+
+def next_wake_delay(db, now=None):
+    """Return exact seconds until the next shadow batch is ready, or None if idle."""
+    now = time.time() if now is None else now
+    if db.execute("SELECT 1 FROM shadow_batches WHERE state IN ('submitting','queued') LIMIT 1").fetchone():
+        return None
+    row = db.execute('SELECT min(received),max(received) FROM shadow_pending').fetchone()
+    if row[0] is None:
+        return None
+    recent = db.execute('SELECT created FROM shadow_batches WHERE created>? ORDER BY created ASC', (now - 3600,)).fetchall()
+    if len(recent) >= HOURLY_BUDGET:
+        return max(1.0, (recent[0][0] + 3600.0) - now)
+    idle_wait = HOT_IDLE_WAIT if is_hot_window(db, now) else IDLE_WAIT
+    by_idle = (row[1] + idle_wait) - now
+    by_max = (row[0] + MAX_WAIT) - now
+    return max(0.0, min(by_idle, by_max))
 
 
 IDLE_WAIT = 45

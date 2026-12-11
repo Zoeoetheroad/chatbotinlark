@@ -15,7 +15,8 @@ class PromptEfficiency(unittest.TestCase):
         self.assertEqual(result['reference']['content'],{'file_key':'f'})
         self.assertNotIn('material_id',msg)
     def test_observation_toggle_does_not_consume_pending(self):
-        db=sqlite3.connect(':memory:');db.row_factory=sqlite3.Row
+        # Verify observation_enabled works even on a raw sqlite3 connection without row_factory.
+        db=sqlite3.connect(':memory:')
         c.setup(db);shadow.setup(db);b.setup(db)
         db.execute('insert into shadow_pending values (1,1)')
         self.assertFalse(b.observation_enabled(db))

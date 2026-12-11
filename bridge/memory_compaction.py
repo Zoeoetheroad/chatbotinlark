@@ -4,6 +4,7 @@ import artifacts
 import context_store as ctx
 import group_config
 import resident
+import runner
 import usage_monitor
 
 COMPACT_TRIGGER = 40
@@ -156,6 +157,53 @@ def format_timeline(db, messages, min_seq=None, max_seq=None):
     return '\n'.join(e[3] for e in entries) if entries else '（暂无近期群聊消息）'
 
 
+def build_turns(db, messages, min_seq=None, max_seq=None):
+    """Build deterministic append-only native multi-turn messages (user/assistant) for prompt caching."""
+    events = []
+    seqs = [m.get('archive_seq') for m in messages if isinstance(m.get('archive_seq'), int)]
+    if min_seq is None and seqs:
+        min_seq = min(seqs)
+    if max_seq is None and seqs:
+        max_seq = max(seqs)
+
+    for item in messages:
+        try:
+            ts = int(item.get('time') or 0) / 1000
+        except (ValueError, TypeError):
+            ts = 0.0
+        dt = datetime.datetime.fromtimestamp(ts, resident.BEIJING) if ts else None
+        stamp = dt.strftime('%m-%d %H:%M') if dt else '--:--'
+        sender = item.get('sender', '')
+        name = artifacts.PEOPLE.get(sender) or (f'群友({sender[-6:]})' if sender else '未知')
+        seq = item.get('archive_seq')
+        line = f'[#{seq} {stamp}] {name}: {_single_line_quoted(readable_text(item))}'
+        events.append((ts, 0, seq or 0, 'user', line))
+
+    for mid, reply_to, raw, confirmed, ref_seq in bounded_receipts(db, min_seq, max_seq):
+        ref = f' (回复#{ref_seq})' if ref_seq is not None else ''
+        dt = datetime.datetime.fromtimestamp(confirmed, resident.BEIJING)
+        stamp = dt.strftime('%m-%d %H:%M')
+        try:
+            body = json.loads(raw) if isinstance(raw, str) else raw
+            text = body.get('text', raw) if isinstance(body, dict) else str(body)
+        except (ValueError, TypeError):
+            text = str(raw)
+        line = f'[我 {stamp}{ref}] {_single_line_quoted(str(text).strip()[:400])}'
+        events.append((confirmed, 1, 0, 'assistant', line))
+
+    events.sort(key=lambda x: (x[0], x[1], x[2]))
+    turns = []
+    for _, _, _, role, line in events:
+        if not turns and role == 'assistant':
+            # Multi-turn APIs require conversation to start with a user turn.
+            turns.append({'role': 'user', 'content': '（历史群聊续接）'})
+        if turns and turns[-1]['role'] == role:
+            turns[-1]['content'] += '\n' + line
+        else:
+            turns.append({'role': role, 'content': line})
+    return turns
+
+
 def active_messages(db, through_seq):
     """Fetch append-only messages strictly after anchor_seq up to through_seq."""
     st = state(db)
@@ -218,52 +266,22 @@ def build_compaction_prompt(old_summary, transcript):
     )
 
 
-def summarize_with_codex(prompt, stop, timeout=120):
-    with tempfile.TemporaryDirectory(prefix='owner-compact-') as tmp:
-        schema = pathlib.Path(tmp) / 'schema.json'
-        out = pathlib.Path(tmp) / 'summary.json'
-        schema.write_text(json.dumps(SCHEMA))
-        args = [
-            '/usr/local/bin/codex', 'exec', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check',
-            '-s', 'read-only', '--disable', 'shell_tool', '--disable', 'unified_exec', '--disable', 'apps',
-            '--disable', 'plugins', '--disable', 'browser_use', '--disable', 'in_app_browser',
-            '--json', '--output-schema', str(schema), '--output-last-message', str(out), '-C', tmp, '-',
-        ]
-        with tempfile.TemporaryFile(mode='w+b') as stdout, tempfile.TemporaryFile(mode='w+b') as stderr:
-            proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
-            started = time.monotonic()
-            try:
-                proc.stdin.write(prompt.encode())
-                proc.stdin.close()
-                while proc.poll() is None:
-                    if stop.wait(0.25) or time.monotonic() - started > timeout:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait()
-                        raise RuntimeError('记忆压缩超时或中断')
-                if proc.returncode or not out.exists():
-                    raise RuntimeError('记忆压缩失败')
-                data = json.loads(out.read_text())
-                text = data.get('summary', '').strip()
-                if not text or len(text) > MAX_SUMMARY_CHARS + 100:
-                    raise ValueError('压缩摘要长度异常')
-                usage = {}
-                stdout.seek(0)
-                for line in stdout:
-                    try:
-                        event = json.loads(line)
-                    except (ValueError, UnicodeDecodeError):
-                        continue
-                    if event.get('type') == 'turn.completed':
-                        usage = event.get('usage', {})
-                return text[:MAX_SUMMARY_CHARS], usage
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
-                    proc.wait(timeout=5)
+def summarize_with_runner(prompt, stop, timeout=120):
+    data, usage = runner.run_json(
+        '你是群聊记忆整理助手，只输出符合 schema 的 JSON。',
+        [{'role': 'user', 'content': prompt}],
+        SCHEMA,
+        stop,
+        timeout=timeout,
+    )
+    text = (data.get('summary') or '').strip() if isinstance(data, dict) else ''
+    if not text or len(text) > MAX_SUMMARY_CHARS + 100:
+        raise ValueError('压缩摘要长度异常')
+    return text[:MAX_SUMMARY_CHARS], usage
+
+
+# Keep legacy alias for backwards compatibility.
+summarize_with_codex = summarize_with_runner
 
 
 def _backoff_seconds(failures):

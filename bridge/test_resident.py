@@ -28,8 +28,13 @@ class ResidentTests(unittest.TestCase):
         r.record_attempt(self.db,j,dict(self.result(),participation='direct'),self.now()-30)
         self.assertIsNone(r.gate(self.db,j,dict(self.result(),participation='ambient'),self.now()))
     def test_new_messages_cancel_stale_candidate(self):
-        j=self.new_job();j['through_seq']=1
+        j=self.new_job()
+        start=self.db.execute('SELECT enabled_ms FROM context_settings').fetchone()[0]
+        c.archive(self.db,c.PILOT,dict(id='om_newer',sender='ou_test',sender_type='user',time=str(start+1000),type='text',text='哈哈'))
         self.assertIsNotNone(r.gate(self.db,j,self.result(),self.now()))
+        # Direct replies tolerate up to 2 fresh messages within 120s so live chat doesn't stall them.
+        self.assertIsNone(r.gate(self.db,j,dict(self.result(),participation='direct'),self.now()+30))
+        self.assertIsNotNone(r.gate(self.db,j,dict(self.result(),participation='direct'),self.now()+121))
     def test_rest_reminder_once_per_night(self):
         j=self.new_job();now=datetime.datetime(2026,12,11,23,45,tzinfo=r.BEIJING).timestamp();j['created']=now
         data=self.result();data['participation']='rest'

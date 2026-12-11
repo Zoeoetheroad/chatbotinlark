@@ -1,16 +1,165 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>群聊助手 · 管理</title>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>能工智人 · 控制台</title>
 <style>
-:root{font:15px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#26352f;background:#fafbf8}*{box-sizing:border-box}body{margin:0}header{max-width:900px;margin:auto;padding:24px 28px 16px;display:flex;align-items:center;justify-content:space-between;gap:20px}h1{font-size:20px;margin:0}nav{display:flex;gap:8px}button{font:inherit;border:1px solid transparent;background:transparent;color:#526158;padding:10px 16px;border-radius:8px;cursor:pointer}button[aria-selected=true]{background:#e6ecdf;color:#26352f}button:hover{border-color:#9baa9f}button:focus-visible,a:focus-visible{outline:2px solid #284e40;outline-offset:3px}iframe{display:block;border:0;width:100%;height:calc(100dvh - 91px)}iframe[hidden]{display:none}.help{position:fixed;right:20px;bottom:10px;font-size:12px;color:#526158;background:#fafbf8;padding:5px}a{color:inherit;text-underline-offset:3px}::selection{background:#d4e4d6}@media(max-width:600px){header{padding:16px;align-items:flex-start;flex-direction:column;gap:12px}iframe{height:calc(100dvh - 126px)}nav{width:100%}nav button{flex:1}}
+:root{
+  --bg:#ffffff;
+  --surface:#f8f9fa;
+  --surface-hover:#f1f3f4;
+  --border:#e8eaed;
+  --text:#1f1f1f;
+  --muted:#5f6368;
+  --blue:#1a73e8;
+  --blue-soft:#e8f0fe;
+  --blue-text:#174ea6;
+  --radius-pill:999px;
+  font:14px/1.5 "Google Sans","PingFang SC",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  color:var(--text);
+  background:var(--bg);
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
+::selection{background:#d2e3fc;color:#174ea6}
+.gemini-bar{
+  height:3px;
+  background:linear-gradient(90deg,#4285f4 0%,#34a853 34%,#fbbc05 68%,#ea4335 100%);
+}
+header{
+  height:60px;
+  padding:0 24px;
+  border-bottom:1px solid var(--border);
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:16px;
+  background:var(--bg);
+}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.brand svg{width:22px;height:22px;flex:none}
+.brand h1{font-size:17px;font-weight:600;letter-spacing:-0.02em;margin:0;white-space:nowrap}
+nav{
+  display:flex;
+  align-items:center;
+  gap:4px;
+  background:var(--surface);
+  padding:4px;
+  border-radius:var(--radius-pill);
+  border:1px solid var(--border);
+}
+nav button{
+  font:inherit;
+  font-size:13px;
+  font-weight:500;
+  border:0;
+  background:transparent;
+  color:var(--muted);
+  padding:6px 16px;
+  border-radius:var(--radius-pill);
+  cursor:pointer;
+  transition:background .16s ease,color .16s ease,box-shadow .16s ease;
+}
+nav button:hover{color:var(--text);background:rgba(255,255,255,.65)}
+nav button[aria-selected=true]{
+  background:#fff;
+  color:var(--blue-text);
+  box-shadow:0 1px 3px rgba(60,64,67,.14);
+}
+.actions{display:flex;align-items:center;gap:8px}
+.ghost-btn{
+  font:inherit;
+  font-size:13px;
+  font-weight:500;
+  color:var(--muted);
+  background:transparent;
+  border:1px solid var(--border);
+  border-radius:var(--radius-pill);
+  padding:6px 12px;
+  cursor:pointer;
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  transition:background .15s ease,color .15s ease,border-color .15s ease;
+}
+.ghost-btn:hover{background:var(--surface-hover);color:var(--text);border-color:#dadce0}
+.ghost-btn svg{width:14px;height:14px}
+button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+iframe{display:block;border:0;width:100%;height:calc(100dvh - 63px);background:var(--bg)}
+iframe[hidden]{display:none}
+@media(max-width:640px){
+  header{height:auto;padding:12px 16px;flex-wrap:wrap;gap:10px}
+  nav{order:3;width:100%}
+  nav button{flex:1}
+  iframe{height:calc(100dvh - 108px)}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
-<header><h1>群聊助手</h1><nav role="tablist" aria-label="选择群聊"><button role="tab" id="support-tab" aria-controls="support" aria-selected="true">项目支持组</button><button role="tab" id="automation-tab" aria-controls="automation" aria-selected="false" tabindex="-1">自动化</button></nav></header>
-<iframe id="support" title="项目支持组管理" role="tabpanel" aria-labelledby="support-tab" src="/panel"></iframe>
-<iframe id="automation" title="自动化群管理" role="tabpanel" aria-labelledby="automation-tab" hidden></iframe>
-<div class="help"><a id="retry" href="#">重新连接</a></div>
+</head>
+<body>
+<div class="gemini-bar" aria-hidden="true"></div>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <defs>
+        <linearGradient id="gSpark" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stop-color="#4285f4"/>
+          <stop offset="38%" stop-color="#ea4335"/>
+          <stop offset="70%" stop-color="#fbbc05"/>
+          <stop offset="100%" stop-color="#34a853"/>
+        </linearGradient>
+      </defs>
+      <path fill="url(#gSpark)" d="M12 2C12.6 7.4 16.6 11.4 22 12C16.6 12.6 12.6 16.6 12 22C11.4 16.6 7.4 12.6 2 12C7.4 11.4 11.4 7.4 12 2Z"/>
+    </svg>
+    <h1>能工智人</h1>
+  </div>
+  <nav role="tablist" aria-label="切换群聊">
+    <button role="tab" id="support-tab" aria-controls="support" aria-selected="true">项目支持组</button>
+    <button role="tab" id="automation-tab" aria-controls="automation" aria-selected="false" tabindex="-1">自动化</button>
+  </nav>
+  <div class="actions">
+    <button id="retry" class="ghost-btn" type="button" title="重新加载当前群面板">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+      <span>重连</span>
+    </button>
+  </div>
+</header>
+<iframe id="support" title="项目支持组控制台" role="tabpanel" aria-labelledby="support-tab" src="/panel"></iframe>
+<iframe id="automation" title="自动化群控制台" role="tabpanel" aria-labelledby="automation-tab" hidden></iframe>
 <script>
-const groups=['support','automation'];let active='support';
-function select(id){if(!groups.includes(id))id='support';active=id;for(const g of groups){const on=g===id,b=document.getElementById(g+'-tab'),f=document.getElementById(g);b.setAttribute('aria-selected',String(on));b.tabIndex=on?0:-1;f.hidden=!on;if(on&&!f.getAttribute('src'))f.src='http://127.0.0.1:18747/panel';}history.replaceState(null,'','#'+id);}
-for(const id of groups){const b=document.getElementById(id+'-tab');b.onclick=()=>select(id);b.onkeydown=e=>{if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){e.preventDefault();const next=e.key==='Home'?'support':e.key==='End'?'automation':groups[1-groups.indexOf(id)];select(next);document.getElementById(next+'-tab').focus();}};}
-document.getElementById('retry').onclick=e=>{e.preventDefault();const f=document.getElementById(active);if(confirm('重新连接会清空这个群尚未发送的输入，继续？'))f.src=f.getAttribute('src');};
-addEventListener('hashchange',()=>select(location.hash.slice(1)));select(location.hash.slice(1));
-</script></html>
+const groups=['support','automation'];
+let active='support';
+function select(id){
+  if(!groups.includes(id))id='support';
+  active=id;
+  for(const g of groups){
+    const on=g===id,b=document.getElementById(g+'-tab'),f=document.getElementById(g);
+    b.setAttribute('aria-selected',String(on));
+    b.tabIndex=on?0:-1;
+    f.hidden=!on;
+    if(on&&!f.getAttribute('src'))f.src='http://127.0.0.1:18747/panel';
+  }
+  history.replaceState(null,'','#'+id);
+}
+for(const id of groups){
+  const b=document.getElementById(id+'-tab');
+  b.onclick=()=>select(id);
+  b.onkeydown=e=>{
+    if(['ArrowLeft','ArrowRight','Home','End'].includes(e.key)){
+      e.preventDefault();
+      const next=e.key==='Home'?'support':e.key==='End'?'automation':groups[1-groups.indexOf(id)];
+      select(next);
+      document.getElementById(next+'-tab').focus();
+    }
+  };
+}
+document.getElementById('retry').onclick=()=>{
+  const f=document.getElementById(active);
+  if(confirm('重新加载会清空这个群还没发出的输入，继续吗？'))f.src=f.getAttribute('src');
+};
+addEventListener('hashchange',()=>select(location.hash.slice(1)));
+select(location.hash.slice(1));
+</script>
+</body>
+</html>

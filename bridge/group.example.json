@@ -16,5 +16,7 @@
     }
   },
   "background": "docs/项目支持组/后台背景.md",
-  "soul": "docs/SOUL.example.md"
+  "soul": "docs/SOUL.example.md",
+  "runner": "codex",
+  "dispatcher": "codex"
 }

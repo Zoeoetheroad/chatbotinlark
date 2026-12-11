@@ -42,9 +42,11 @@ def gate(db,job,result,now=None):
     cfg=settings(db)
     if not cfg['proactive'] or job['through_seq']<=cfg['after_seq']:return '主动发言未开启或属于启用前消息'
     if now-job['created']>600:return '候选已过时'
-    latest=db.execute('SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=?',(ctx.PILOT,)).fetchone()[0]
-    if latest>job['through_seq']:return '有新消息，等待下一批重新判断'
     kind=result.get('participation','ambient')
+    latest=db.execute('SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=?',(ctx.PILOT,)).fetchone()[0]
+    if latest>job['through_seq']:
+        if kind!='direct' or latest-job['through_seq']>2 or now-job['created']>120:
+            return '有新消息，等待下一批重新判断'
     dt=datetime.datetime.fromtimestamp(now,BEIJING);quiet=dt.hour>=23 and dt.minute>=30 or dt.hour<6
     if quiet and kind not in ('direct','rest'):return '夜间仅回应直接交流或适度提醒休息'
     night=(dt.date()-datetime.timedelta(days=1) if dt.hour<6 else dt.date()).isoformat()

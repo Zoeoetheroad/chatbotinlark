@@ -26,6 +26,7 @@ ROUTES=group_config.CONFIG.get('routes',ROUTES)
 RULES=str(pathlib.Path(__file__).resolve().parent.parent/'docs/转发与回复规则.md')
 for route in ROUTES.values():route['rules']=RULES
 STOP = threading.Event()
+WAKE_INBOX = threading.Event()
 LOG = logging.getLogger('bridge')
 
 def run(args, timeout=45):
@@ -136,6 +137,7 @@ def build_prompt(event, fetch=None, snapshot=None):
 
 def database():
     db = sqlite3.connect(BASE / 'inbox.sqlite')
+    db.row_factory = sqlite3.Row
     db.execute('CREATE TABLE IF NOT EXISTS inbox (id TEXT PRIMARY KEY, event TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, updated REAL NOT NULL)')
     db.commit()
     context_store.setup(db)
@@ -145,7 +147,8 @@ def database():
 
 def worker():
     db = database()
-    while not STOP.wait(1):
+    while not STOP.is_set():
+        WAKE_INBOX.clear()
         row = db.execute("SELECT id,event,attempts FROM inbox WHERE state='pending' AND updated <= ? ORDER BY updated LIMIT 1", (time.time(),)).fetchone()
         if not row:
             try:
@@ -156,8 +159,13 @@ def worker():
                     background.enqueue(db,'shadow:'+str(batch[0]),'shadow',payload,batch[2],target_row[0] if target_row else None,batch[0])
                     db.execute("UPDATE shadow_batches SET state='queued' WHERE id=? AND state='submitting'",(batch[0],));db.commit()
                     LOG.info('background shadow queued batch=%s',batch[0])
+                    continue
             except Exception as exc:
                 LOG.error('shadow needs attention error_type=%s',type(exc).__name__)
+            delay = shadow.next_wake_delay(db) if background.observation_enabled(db) else None
+            cap = 2.0 if group_config.WORKER_ONLY else 15.0
+            wait_sec = cap if delay is None else min(cap, max(0.05, delay))
+            WAKE_INBOX.wait(timeout=wait_sec)
             continue
         mid, raw, attempts = row
         try:
@@ -172,9 +180,10 @@ def worker():
                 msg = get_message(event['message_id'], chat_id)
                 sender = msg.get('sender') or {}
                 if sender.get('id') == event.get('sender_id') and sender.get('id') != BOT:
-                    context_seq = context_store.archive(db, chat_id, pack(msg))
+                    packed = pack(msg)
+                    context_seq = context_store.archive(db, chat_id, packed)
                     if context_seq is not None:
-                        shadow.observe(db, context_seq, mentions_bot(msg))
+                        shadow.observe(db, context_seq, mentions_bot(msg), text=packed.get('text'))
                 snapshot = context_store.context(db, chat_id, context_seq) if context_seq is not None else None
                 if snapshot is not None: snapshot['conversation'] = conversation_state.snapshot(db)
                 prompt = build_prompt(event, lambda mid: msg if mid == event['message_id'] else get_message(mid, chat_id), snapshot)
@@ -221,7 +230,8 @@ def main():
     lock = open(BASE / 'bridge.lock', 'w')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-    def stop(*_): STOP.set()
+    def stop(*_):
+        STOP.set(); WAKE_INBOX.set(); background.WAKE_WORKER.set(); background.WAKE_COMPACT.set()
     signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
     db = database()
     panel_server = background.start(STOP)
@@ -248,6 +258,7 @@ def main():
                     mid = event.get('message_id','')
                     if event.get('chat_id') not in ROUTES or not event.get('sender_id') or event.get('sender_id') == BOT or not re.fullmatch(r'om_[A-Za-z0-9_-]+', mid): continue
                     db.execute("INSERT OR IGNORE INTO inbox(id,event,state,updated) VALUES (?,?,'pending',?)",(mid,json.dumps(event),time.time()));db.commit()
+                    WAKE_INBOX.set()
                 except (ValueError, TypeError): LOG.warning('discarded malformed event')
         finally:
             if child.poll() is None: child.terminate()
@@ -258,8 +269,4 @@ def main():
     panel_server.shutdown()
     db.close()
 
-if __name__ == '__main__':
-    required=('chat','owner_id','bot_id','profile','routes','people')
-    if any(not group_config.CONFIG.get(k) for k in required) or '_example_' in json.dumps(group_config.CONFIG):
-        raise SystemExit('Configure real local IDs in ignored bridge/group.json before starting; examples cannot send messages.')
-    main()
+if __name__ == '__main__': main()

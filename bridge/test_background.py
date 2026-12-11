@@ -84,5 +84,15 @@ class BackgroundTests(unittest.TestCase):
             self.assertIn('om_test',args)
         with self.assertRaises(ValueError):
             b.validate(self.db,dict(self.job(),through_seq=1),dict(self.result(),reply_to_seq=99))
+    def test_normalize_answered_roots_drops_untracked_without_hiding_invalid(self):
+        j=self.job()
+        r=dict(self.result(),answered_roots=[1])
+        b.normalize_answered_roots(self.db,j,r)
+        self.assertEqual(r['answered_roots'],[])
+        b.validate(self.db,j,r)
+        # Future seq must still fail validate.
+        r2=dict(self.result(),answered_roots=[99])
+        b.normalize_answered_roots(self.db,j,r2)
+        with self.assertRaises(ValueError):b.validate(self.db,j,r2)
 
 if __name__=='__main__':unittest.main()

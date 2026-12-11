@@ -2,6 +2,7 @@
 import json,os,pathlib,subprocess,tempfile,time,uuid,argparse,threading
 import context_store as ctx
 import conversation_state as rules
+import dispatcher
 import group_config
 
 ROOT=rules.ROOT
@@ -70,17 +71,8 @@ def bootstrap(work):
       '此命令会核验当前 CODEX_THREAD_ID 与绑定会话，只将明确交付内容交回；不用暂停整群、不用转发整段会话。\n'
       '交接材料：\n'+work['packet'])
     instructions=instructions.replace('这是 owner 从项目支持组接手','这是 owner 从'+group_config.NAME+'接手').replace('【项目支持组 ·','【'+group_config.NAME+' ·')
-    # Persistent Codex CLI sessions are desktop-openable. No untrusted group task executes on bootstrap.
-    with tempfile.TemporaryFile(mode='w+b') as out,tempfile.TemporaryFile(mode='w+b') as err:
-        p=subprocess.run(['/usr/local/bin/codex','exec','--skip-git-repo-check','-s','workspace-write','-C',str(ROOT),'--json','-'],input=instructions.encode(),stdout=out,stderr=err,timeout=240)
-        out.seek(0);thread=None
-        for line in out:
-            try:event=json.loads(line)
-            except ValueError:continue
-            if event.get('type')=='thread.started':thread=event.get('thread_id')
-        if thread:uuid.UUID(thread)
-        if p.returncode or not thread:raise RuntimeError('工作会话创建未确认，请核查后再试，未自动重试')
-        return thread
+    # Pluggable heavy-work handoff (default Codex desktop session, or Antigravity conversation).
+    return dispatcher.dispatch(instructions, ROOT, title=f'{group_config.NAME} · 工作 #{work["id"]}：{work["title"]}')
 
 def worker(stop):
     import background as b

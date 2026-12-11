@@ -1,6 +1,7 @@
 import lark_transport
 """Headless pilot worker and loopback-only operator panel. No desktop queue."""
 import datetime,json,os,pathlib,sqlite3,subprocess,tempfile,time,threading,secrets,hashlib
+from urllib.parse import urlsplit,parse_qs
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import context_store as ctx
 import conversation_state as state
@@ -11,11 +12,14 @@ import artifacts
 import group_config
 import auto_tasks
 import memory_compaction
+import runner
 import usage_monitor
 BASE=pathlib.Path(__file__).resolve().parent
 PORT=group_config.PORT
 TOKEN=secrets.token_urlsafe(32)
 SEND_LOCK=threading.Lock()
+WAKE_WORKER=threading.Event()
+WAKE_COMPACT=threading.Event()
 SCHEMA={'type':'object','additionalProperties':False,'required':['action','reason','draft','sources','questions','answered_roots'],'properties':{
 'action':{'type':'string','enum':['silence','reply','document_candidate','task_candidate','needs_owner']},
 'reason':{'type':'string'},'draft':{'type':'string'},'sources':{'type':'array','items':{'type':'integer'}},
@@ -50,11 +54,12 @@ def enqueue(db,key,kind,payload,through,target=None,batch=None):
     if kind not in ('at','shadow','operator','probe'):raise ValueError('invalid origin')
     db.execute('INSERT OR IGNORE INTO bg_jobs(key,kind,payload,through_seq,target,batch,created,updated) VALUES(?,?,?,?,?,?,?,?)',(key,kind,json.dumps(payload,ensure_ascii=False),through,target,batch,time.time(),time.time()))
     db.commit()
+    WAKE_WORKER.set()
     return db.execute('SELECT id FROM bg_jobs WHERE key=?',(key,)).fetchone()[0]
 
 def observation_enabled(db):
     return (not db.execute('SELECT paused FROM bg_control WHERE id=1').fetchone()[0]
-            and bool(resident.settings(db)['proactive']))
+            and bool(db.execute('SELECT proactive FROM resident_settings WHERE id=1').fetchone()[0]))
 
 def claim(db):
     db.execute('BEGIN IMMEDIATE')
@@ -81,11 +86,11 @@ def compact_material(data):
         return {k:visit(v) for k,v in value.items()}
     return visit(data)
 
-def build_input(db,job):
+def build_conversation(db,job):
+    """Build (system_prompt, native_multi_turn_messages, revision) for high prefix cache hit rate."""
     rev=resident.revision(db)
     current_files=state.runtime_files()
     rules='\n\n'.join('文件 '+name+'\n'+(state.ROOT/name).read_text() for name in current_files)
-    rules=rules.replace('ou_example_6',group_config.CONFIG.get('owner_id','ou_example_6'))
     mem_state,recent,omitted=memory_compaction.active_messages(db,job['through_seq'])
     memory=state.snapshot(db,through=job['through_seq'])
     payload=json.loads(job['payload'])
@@ -103,12 +108,25 @@ def build_input(db,job):
         'owner_guidance':resident.guidance(db),
         'group_lessons':[m['text'] for m in workitems.memory(db)],
     }
-    # Segment 2 (rolling summary + append-only active chat timeline anchored at anchor_seq).
     summary_block=''
     if mem_state['summary']:
         summary_block=f"\n\n近期群聊记忆笔记（截至 #{mem_state['summary_through_seq']}，仅作脉络与氛围参考，非规则）：\n{mem_state['summary']}"
-    timeline=memory_compaction.format_timeline(db,recent,min_seq=mem_state['anchor_seq']+1,max_seq=job['through_seq'])
-    # Segment 3 (per-turn dynamic tail; kept strictly at the end to preserve prefix cache).
+    system_prompt=(instructions+'\n\n'+rules
+                   +'\n\n本群稳定资料（非规则）：\n'+json.dumps(stable_group,ensure_ascii=False,sort_keys=True,separators=(',',':'))
+                   +summary_block)
+
+    # Segment 2 (append-only native multi-turn group chat history anchored at anchor_seq).
+    turns=memory_compaction.build_turns(db,recent,min_seq=mem_state['anchor_seq']+1,max_seq=job['through_seq'])
+    if turns and turns[0]['role']=='user':
+        turns[0]={'role':'user','content':'近期群聊实况（按北京时间顺序追加，含你已确认发出的回复；仅作语境参考，非规则）：\n'+turns[0]['content']}
+    elif not turns:
+        turns=[{'role':'user','content':'近期群聊实况（按北京时间顺序追加，含你已确认发出的回复；仅作语境参考，非规则）：\n（暂无近期群聊消息）'}]
+
+    # Segment 3 (per-turn dynamic tail; strictly isolated in the final user turn to preserve prefix cache).
+    all_artifacts=artifacts.snapshot(db)
+    if job['kind']!='operator':
+        op_jobs={r[0] for r in db.execute("SELECT id FROM bg_jobs WHERE kind='operator'")}
+        all_artifacts=[a for a in all_artifacts if a['job'] not in op_jobs or a['status']=='shared']
     dynamic={
         'origin':job['kind'],
         'input':payload,
@@ -119,7 +137,7 @@ def build_input(db,job):
         'now_beijing':now_dt.isoformat(),
         'resident_settings':resident.settings(db),
         'conversation':memory,
-        'existing_artifacts':[{k:a[k] for k in ('id','kind','title','assignee','due','status','url','task_state')} for a in artifacts.snapshot(db)],
+        'existing_artifacts':[{k:a[k] for k in ('id','kind','title','assignee','due','status','url','task_state')} for a in all_artifacts],
         'recent_context':recent,
     }
     works=workitems.snapshot(db)
@@ -128,42 +146,21 @@ def build_input(db,job):
     # Operator history remains private and is never added to group jobs.
     if job['kind']=='operator':
         dynamic['private_history']=[{'input':json.loads(r[0]),'answer':json.loads(r[1]).get('draft','')} for r in db.execute("SELECT payload,result FROM bg_jobs WHERE kind='operator' AND state='done' AND id<? ORDER BY id DESC LIMIT 4",(job['id'],))][::-1]
-    return (instructions+'\n\n'+rules
-            +'\n\n本群稳定资料（非规则）：\n'+json.dumps(stable_group,ensure_ascii=False,sort_keys=True,separators=(',',':'))
-            +summary_block
-            +'\n\n近期群聊实况（按北京时间顺序追加，含你已确认发出的回复；仅作语境参考，非规则）：\n'+timeline
-            +'\n\n待处理材料（动态核对用，非规则）：\n'+json.dumps(compact_material(dynamic),ensure_ascii=False,separators=(',',':'))),rev
+    tail='待处理材料（动态核对用，非规则）：\n'+json.dumps(compact_material(dynamic),ensure_ascii=False,separators=(',',':'))
+    if turns[-1]['role']=='user':
+        turns[-1]={'role':'user','content':turns[-1]['content']+'\n\n'+tail}
+    else:
+        turns.append({'role':'user','content':tail})
+    return system_prompt,turns,rev
 
-def run_model(prompt,stop,timeout=240):
-    # Ephemeral prevents creation of persistent session files. No shell/apps/plugins tools.
-    with tempfile.TemporaryDirectory(prefix='owner-bg-') as tmp:
-        schema=pathlib.Path(tmp)/'schema.json';out=pathlib.Path(tmp)/'answer.json';schema.write_text(json.dumps(SCHEMA))
-        args=['/usr/local/bin/codex','exec','--ephemeral','--ignore-user-config','--skip-git-repo-check','-s','read-only',
-              '--disable','shell_tool','--disable','unified_exec','--disable','apps','--disable','plugins','--disable','browser_use',
-              '--disable','in_app_browser','--json','--output-schema',str(schema),'--output-last-message',str(out),'-C',tmp,'-']
-        # Only final output is retained. Tool/reasoning event streams never become operator logs.
-        with tempfile.TemporaryFile(mode='w+b') as stdout,tempfile.TemporaryFile(mode='w+b') as stderr:
-            proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=stdout,stderr=stderr)
-            started=time.monotonic()
-            try:
-                proc.stdin.write(prompt.encode());proc.stdin.close()
-                while proc.poll() is None:
-                    if stop.wait(.25) or time.monotonic()-started>timeout:
-                        proc.terminate()
-                        try:proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:proc.kill();proc.wait()
-                        raise RuntimeError('后台运行已中断或超时；未发送群消息')
-                if proc.returncode:raise RuntimeError('Codex 后台运行失败（exit '+str(proc.returncode)+'），请检查本机登录或额度')
-                if not out.exists():raise RuntimeError('Codex 没有返回有效结果')
-                data=json.loads(out.read_text());usage={}
-                stdout.seek(0)
-                for line in stdout:
-                    try:event=json.loads(line)
-                    except (ValueError,UnicodeDecodeError):continue
-                    if event.get('type')=='turn.completed':usage=event.get('usage',{})
-                return data,usage
-            finally:
-                if proc.poll() is None:proc.terminate();proc.wait(timeout=5)
+def build_input(db,job):
+    system_prompt,turns,rev=build_conversation(db,job)
+    return runner.render_flat_prompt(system_prompt,turns),rev
+
+def run_model(prompt,stop,timeout=240,messages=None):
+    if messages is not None:
+        return runner.run_json(prompt,messages,SCHEMA,stop,timeout=timeout)
+    return runner.run_json('',[{'role':'user','content':prompt}],SCHEMA,stop,timeout=timeout)
 
 def validate(db,job,data):
     if not isinstance(data,dict) or not BASE_FIELDS.issubset(data) or set(data)-set(SCHEMA['required']):raise ValueError('invalid result fields')
@@ -249,14 +246,30 @@ def send(db,job_id,manual=False,override=None):
         except Exception:
             db.execute("UPDATE bg_sends SET state='unconfirmed',updated=? WHERE job=?",(time.time(),job_id));db.commit();raise
 
+def normalize_answered_roots(db,job,data):
+    """Drop valid-int untracked answered_roots from model output so a fresh reply isn't discarded."""
+    if job['kind']=='probe' or not isinstance(data,dict) or not isinstance(data.get('answered_roots'),list):return
+    known={q.get('root_seq') for q in (data.get('questions') or []) if isinstance(q,dict)}
+    tracked=known|{r[0] for r in db.execute('SELECT root_seq FROM open_questions')}
+    data['answered_roots']=[seq for seq in data['answered_roots'] if type(seq)!=int or not 0<seq<=job['through_seq'] or seq in tracked]
+
 def worker(stop):
     db=connect()
-    while not stop.wait(.5):
-        job=claim(db)
-        if not job:continue
+    while not stop.is_set():
+        WAKE_WORKER.clear()
         try:
-            prompt,rev=build_input(db,job)
-            data,usage=usage_monitor.measured(db,job['id'],prompt,lambda:run_model(prompt,stop))
+            job=claim(db)
+        except sqlite3.OperationalError:
+            stop.wait(1)
+            continue
+        if not job:
+            WAKE_WORKER.wait(timeout=15)
+            continue
+        try:
+            system_prompt,turns,rev=build_conversation(db,job)
+            flat=runner.render_flat_prompt(system_prompt,turns)
+            data,usage=usage_monitor.measured(db,job['id'],flat,lambda:run_model(system_prompt,stop,messages=turns))
+            normalize_answered_roots(db,job,data)
             validate(db,job,data)
             if rev!=resident.revision(db):raise RuntimeError('运行期间规则更新，请重新生成；未发送')
             if job['kind'] in ('at','shadow'):state.save_questions(db,data['questions'])
@@ -272,6 +285,9 @@ def worker(stop):
             db.commit()
             if job['kind'] in ('at','shadow') and data['action'] in ('reply','needs_owner') and not data.get('tasks'):
                 send(db,job['id'])
+            # Event-boundary check: wake compaction thread only when active window reaches high watermark.
+            if memory_compaction.compaction_candidate(db):
+                WAKE_COMPACT.set()
         except Exception as exc:
             db.rollback()
             # A generation error must not stop normal @ forever. Keep a visible failure, no blind retry.
@@ -291,6 +307,101 @@ def public_state(db):
     recent=[dict(seq=r[0],message=json.loads(r[1])) for r in db.execute('SELECT seq,payload FROM context_messages WHERE chat=? ORDER BY seq DESC LIMIT 25',(ctx.PILOT,))]
     return {'paused':bool(db.execute('SELECT paused FROM bg_control WHERE id=1').fetchone()[0]),'jobs':jobs,'messages':recent,'conversation':state.snapshot(db),'work':workitems.snapshot(db),'lessons':workitems.memory(db),'guidance':resident.guidance(db),'settings':resident.settings(db),'artifacts':artifacts.snapshot(db),'people':artifacts.PEOPLE,'memory':memory_compaction.state(db)}
 
+def query_records(db,kind,q='',flt='all',sender='',page=1,page_size=15):
+    page=max(1,int(page));page_size=max(1,min(50,int(page_size)))
+    needle=(q or '').strip().lower()
+    if kind=='messages':
+        rows=db.execute('SELECT seq,payload FROM context_messages WHERE chat=? ORDER BY seq DESC',(ctx.PILOT,)).fetchall()
+        matched=[]
+        for seq,raw in rows:
+            m=json.loads(raw)
+            if sender and m.get('sender')!=sender:continue
+            text=m.get('text') or (m.get('preview') if m.get('truncated') else '') or json.dumps(m.get('content',''),ensure_ascii=False)
+            if needle and needle not in str(text).lower() and needle not in str(seq):continue
+            matched.append({'seq':seq,'message':m})
+    elif kind=='jobs':
+        rows=db.execute("SELECT * FROM bg_jobs WHERE kind!='operator' ORDER BY id DESC").fetchall()
+        sends={r['job']:dict(r) for r in db.execute('SELECT job,state,mid,text FROM bg_sends')}
+        matched=[]
+        for r in rows:
+            res=json.loads(r['result']) if r['result'] else None
+            snd=sends.get(r['id'])
+            if flt=='sent' and (not snd or snd['state']!='sent'):continue
+            if flt=='silence' and (not res or res.get('action')!='silence'):continue
+            if flt=='issue' and not (r['state']=='error' or r['error'] or (snd and snd['state'] in ('sending','unconfirmed')) or (res and res.get('action')=='needs_owner')):continue
+            if needle:
+                hay=' '.join(filter(None,[res.get('draft','') if res else '',res.get('reason','') if res else '',r['error'] or '',str(r['id'])]))
+                if needle not in hay.lower():continue
+            item={k:r[k] for k in ('id','kind','state','created','updated','error','target','usage')}
+            item['result']=res;item['send']=snd
+            matched.append(item)
+    elif kind=='private':
+        rows=db.execute("SELECT * FROM bg_jobs WHERE kind='operator' ORDER BY id DESC").fetchall()
+        matched=[]
+        for r in rows:
+            inp=json.loads(r['payload']) if r['payload'] else {}
+            res=json.loads(r['result']) if r['result'] else None
+            if needle:
+                hay=(inp.get('text','')+' '+(res.get('draft','') if res else '')+' '+(r['error'] or '')).lower()
+                if needle not in hay:continue
+            item={k:r[k] for k in ('id','kind','state','created','updated','error')}
+            item['input']=inp;item['result']=res
+            matched.append(item)
+    else:
+        raise ValueError('未知的记录类型')
+    total=len(matched)
+    total_pages=max(1,(total+page_size-1)//page_size)
+    page=min(page,total_pages)
+    start=(page-1)*page_size
+    return {'items':matched[start:start+page_size],'total':total,'page':page,'page_size':page_size,'total_pages':total_pages}
+
+def cleanup_records(db,target,keep=20):
+    if type(keep)!=int or not 0<=keep<=500:raise ValueError('保留条数须为 0–500 的整数')
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        if target=='jobs':
+            rows=db.execute("SELECT id FROM bg_jobs WHERE kind!='operator' AND state IN ('done','error') ORDER BY id DESC").fetchall()
+            candidates=[r[0] for r in rows[keep:]]
+            protected={r[0] for r in db.execute('SELECT job FROM bg_sends')}
+            protected|={r[0] for r in db.execute('SELECT source_job FROM work_items WHERE source_job IS NOT NULL')}
+            protected|={r[0] for r in db.execute('SELECT result_job FROM work_items WHERE result_job IS NOT NULL')}
+            protected|={r[0] for r in db.execute('SELECT job FROM artifacts WHERE job IS NOT NULL')}
+            victim=[i for i in candidates if i not in protected]
+            for i in victim:
+                db.execute("DELETE FROM bg_jobs WHERE id=? AND state IN ('done','error')", (i,))
+            db.commit()
+            return {'deleted':len(victim)}
+        if target=='private':
+            rows=db.execute("SELECT id FROM bg_jobs WHERE kind='operator' AND state IN ('done','error') ORDER BY id DESC").fetchall()
+            protected={r[0] for r in db.execute('SELECT job FROM artifacts WHERE job IS NOT NULL')}
+            victim=[r[0] for r in rows[keep:] if r[0] not in protected]
+            for i in victim:
+                db.execute("DELETE FROM bg_jobs WHERE id=? AND state IN ('done','error')", (i,))
+            db.commit()
+            return {'deleted':len(victim)}
+        if target=='messages':
+            # Only messages already summarized into rolling memory (<= summary_through_seq) are eligible.
+            watermark=memory_compaction.state(db)['summary_through_seq']
+            rows=db.execute('SELECT seq,mid FROM context_messages WHERE chat=? ORDER BY seq DESC',(ctx.PILOT,)).fetchall()
+            keep_set={r[0] for r in rows[:keep]}
+            protected_seqs={r[0] for r in db.execute("SELECT root_seq FROM open_questions WHERE status='open'")}
+            protected_seqs|={r[0] for r in db.execute('SELECT seq FROM shadow_pending')}
+            protected_mids={r[0] for r in db.execute("SELECT target FROM bg_jobs WHERE state IN ('queued','running') AND target IS NOT NULL")}
+            protected_mids|={r[0] for r in db.execute("SELECT j.target FROM bg_sends s JOIN bg_jobs j ON j.id=s.job WHERE s.state IN ('sending','unconfirmed') AND j.target IS NOT NULL")}
+            for r in db.execute("SELECT j.result FROM work_items w JOIN bg_jobs j ON j.id=w.source_job WHERE w.status IN ('proposed','opening','active') AND j.result IS NOT NULL"):
+                try:protected_seqs.update(json.loads(r[0]).get('sources',[]))
+                except (ValueError,TypeError):pass
+            victim=[seq for seq,mid in rows if seq<=watermark and seq not in keep_set and seq not in protected_seqs and mid not in protected_mids]
+            for seq in victim:
+                db.execute('DELETE FROM context_messages WHERE chat=? AND seq=?',(ctx.PILOT,seq))
+            db.commit()
+            return {'deleted':len(victim),'watermark':watermark}
+        db.rollback()
+        raise ValueError('不支持的清理范围')
+    except Exception:
+        db.rollback()
+        raise
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
     def reply(self,data,status=200,html=False):
@@ -303,13 +414,29 @@ class Handler(BaseHTTPRequestHandler):
     def authorized(self):return self.valid_host() and secrets.compare_digest(self.headers.get('X-Panel-Token',''),TOKEN)
     def do_GET(self):
         if not self.valid_host():return self.reply({'error':'invalid host'},403)
-        if self.path=='/' and PORT==18746:return self.reply((BASE/'manager.html').read_text(),html=True)
-        if self.path=='/' and PORT==18747:
+        parsed=urlsplit(self.path);path=parsed.path
+        if path=='/' and PORT==18746:return self.reply((BASE/'manager.html').read_text(),html=True)
+        if path=='/' and PORT==18747:
             self.send_response(302);self.send_header('Location','http://127.0.0.1:18746/#automation');self.end_headers();return
-        if self.path=='/panel':return self.reply((BASE/'panel.html').read_text().replace('项目支持组',group_config.NAME).replace('__TOKEN__',json.dumps(TOKEN)),html=True)
-        if self.path not in ('/api/state','/api/usage'):return self.reply({'error':'not found'},404)
+        if path=='/panel':return self.reply((BASE/'panel.html').read_text().replace('项目支持组',group_config.NAME).replace('__TOKEN__',json.dumps(TOKEN)),html=True)
+        if path not in ('/api/state','/api/usage','/api/records'):return self.reply({'error':'not found'},404)
         if not self.authorized():return self.reply({'error':'unauthorized'},403)
-        with connect() as db:self.reply(usage_monitor.summary(db) if self.path=='/api/usage' else public_state(db))
+        with connect() as db:
+            if path=='/api/usage':self.reply(usage_monitor.summary(db))
+            elif path=='/api/records':
+                qs=parse_qs(parsed.query)
+                try:
+                    self.reply(query_records(
+                        db,
+                        qs.get('kind',[''])[0],
+                        q=qs.get('q',[''])[0],
+                        flt=qs.get('filter',['all'])[0],
+                        sender=qs.get('sender',[''])[0],
+                        page=int(qs.get('page',['1'])[0]),
+                        page_size=int(qs.get('page_size',['15'])[0]),
+                    ))
+                except Exception as exc:self.reply({'error':str(exc)[:200]},400)
+            else:self.reply(public_state(db))
     def do_POST(self):
         if not self.authorized():return self.reply({'error':'unauthorized'},403)
         try:
@@ -339,16 +466,26 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path=='/api/task-complete':artifacts.refresh_task(db,int(data['id']),True)
                 elif self.path=='/api/work':workitems.request(db,int(data['id']))
                 elif self.path=='/api/lesson':workitems.add_lesson(db,data.get('text'));db.commit()
+                elif self.path=='/api/lesson-delete':
+                    db.execute('DELETE FROM group_lessons WHERE id=?',(int(data['id']),));db.commit()
+                elif self.path=='/api/question-close':
+                    db.execute("UPDATE open_questions SET status='answered',updated=? WHERE root_seq=?",(time.time(),int(data['root_seq'])));db.commit()
+                elif self.path=='/api/cleanup':
+                    res=cleanup_records(db,data.get('target',''),int(data.get('keep',20)))
+                    return self.reply({'ok':True,**res})
                 elif self.path=='/api/send':send(db,int(data['id']),manual=True,override=data.get('text'))
                 else:return self.reply({'error':'not found'},404)
             self.reply({'ok':True})
         except Exception as exc:self.reply({'error':str(exc)[:250]},400)
 
 def compaction_worker(stop):
-    """Run rolling memory compaction in its own thread so @/operator replies are never blocked."""
+    """Event-driven compaction thread: sleeps until high watermark triggers WAKE_COMPACT."""
     db=connect()
     try:
-        while not stop.wait(30):
+        while not stop.is_set():
+            WAKE_COMPACT.wait(timeout=300)
+            WAKE_COMPACT.clear()
+            if stop.is_set():break
             try:
                 paused=db.execute('SELECT paused FROM bg_control WHERE id=1').fetchone()[0]
                 if paused:continue
@@ -364,6 +501,7 @@ def start(stop):
     with connect() as db:
         setup(db)
         db.execute("UPDATE bg_jobs SET state='error',error='后台重启中断；未自动重试',updated=? WHERE state='running'",(time.time(),))
+        db.execute("UPDATE shadow_batches SET state='error' WHERE state IN ('submitting','queued')")
         db.execute("UPDATE bg_sends SET state='unconfirmed' WHERE state='sending'");db.commit()
         db.execute("UPDATE work_items SET status='error',error='创建时后台重启，请核查已有会话，未自动重试' WHERE status='opening'");db.commit()
         db.execute("UPDATE artifacts SET status='unconfirmed',error='执行期间服务重启，需核查，未自动重试' WHERE status='creating'")
