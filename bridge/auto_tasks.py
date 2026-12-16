@@ -53,6 +53,7 @@ def validated(db,job,items):
             row=db.execute('SELECT mid,payload FROM context_messages WHERE chat=? AND seq=?',(ctx.PILOT,ref['seq'])).fetchone()
             if not row:raise ValueError('任务来源不属于本群')
             message=json.loads(row['payload']);quote=ref['quote']
+            if message.get('backfill'):raise ValueError('历史补收不能触发自动任务')
             # Automatic execution currently requires plain-text evidence, not attachment instructions.
             if not isinstance(quote,str) or not 1<=len(quote)<=1500 or quote not in message.get('text',''):raise ValueError('任务依据必须是群消息原文')
             name=artifacts.PEOPLE[art['assignee']]
@@ -72,7 +73,7 @@ def propose(db,job,data,revision):
     cfg=resident.settings(db)
     if not cfg['proactive'] or job['through_seq']<=cfg['after_seq']:return
     if time.time()-job['created']>600:return
-    latest=db.execute('SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=?',(ctx.PILOT,)).fetchone()[0]
+    latest=db.execute("SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=? AND json_extract(payload,'$.backfill') IS NOT 1",(ctx.PILOT,)).fetchone()[0]
     if latest>job['through_seq']:return
     for art,refs in prepared:
         # Same original assignment cannot multiply because a model rewords its title.
@@ -89,6 +90,6 @@ def stale(db,row):
     if not cfg['proactive']:return '自动参与已暂停'
     job=db.execute('SELECT * FROM bg_jobs WHERE id=?',(row['job'],)).fetchone()
     if not job or time.time()-job['created']>600:return '任务候选过时，需要重新核对'
-    newest=db.execute('SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=?',(ctx.PILOT,)).fetchone()[0]
+    newest=db.execute("SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=? AND json_extract(payload,'$.backfill') IS NOT 1",(ctx.PILOT,)).fetchone()[0]
     if newest>job['through_seq']:return '群里有更新，任务等待重新核对'
     return None

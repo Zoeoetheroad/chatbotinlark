@@ -18,5 +18,8 @@
   "background": "docs/项目支持组/后台背景.md",
   "soul": "docs/SOUL.example.md",
   "runner": "codex",
-  "dispatcher": "codex"
+  "dispatcher": "codex",
+  "lively_chat": false,
+  "workspace": "",
+  "workspace_docs": []
 }

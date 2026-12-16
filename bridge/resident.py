@@ -2,6 +2,7 @@
 import json,time,datetime,hashlib
 from zoneinfo import ZoneInfo
 import context_store as ctx
+import group_config
 import conversation_state as rules
 
 BEIJING=ZoneInfo('Asia/Shanghai')
@@ -14,9 +15,9 @@ def setup(db):
     CREATE TABLE IF NOT EXISTS proactive_attempts(job INTEGER PRIMARY KEY,kind TEXT NOT NULL,night TEXT,created REAL NOT NULL);
     ''');db.commit()
 
-def revision(db):
+def revision(db,snapshot=None):
     n=db.execute('SELECT revision FROM resident_settings WHERE id=1').fetchone()[0]
-    return rules.revision()+((':'+str(n)) if n else '')
+    return (rules.revision() if snapshot is None else rules.revision(snapshot))+((':'+str(n)) if n else '')
 
 def settings(db):return dict(db.execute('SELECT * FROM resident_settings WHERE id=1').fetchone())
 
@@ -48,15 +49,31 @@ def has_followup(db, sent_at):
         if any(m.get('id') in (bridge.BOT,bridge.PROFILE) for m in msg.get('mentions',[])):return True
     return False
 
+def ambient_limit(db,now):
+    # Hourly cap: at most 2 ambient interjections per hour.
+    recent_ambient=[r[0] for r in db.execute("SELECT created FROM proactive_attempts WHERE kind='ambient' AND created>? ORDER BY created DESC",(now-3600,))]
+    if len(recent_ambient)>=2:return '主动插话已达每小时上限'
+    # Backoff when previous ambient interjections got no follow-up within 5 minutes (10m -> 20m -> 40m).
+    past=[r[0] for r in db.execute("SELECT created FROM proactive_attempts WHERE kind='ambient' ORDER BY created DESC LIMIT 3")]
+    if past:
+        ignored=0
+        for ts in past:
+            replied=has_followup(db,ts)
+            if replied:break
+            ignored+=1
+        cooldown=min(2400,600*(2**min(max(ignored-1,0),2)))
+        if now-past[0]<cooldown:return '主动发言冷却中'
+    return None
+
 def gate(db,job,result,now=None):
     now=time.time() if now is None else now
     cfg=settings(db)
     if not cfg['proactive'] or job['through_seq']<=cfg['after_seq']:return '主动发言未开启或属于启用前消息'
     if now-job['created']>600:return '候选已过时'
     kind=result.get('participation','ambient')
-    latest=db.execute('SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=?',(ctx.PILOT,)).fetchone()[0]
+    latest=db.execute("SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=? AND json_extract(payload,'$.backfill') IS NOT 1",(ctx.PILOT,)).fetchone()[0]
     if latest>job['through_seq']:
-        fresh_count=db.execute('SELECT count(*) FROM context_messages WHERE chat=? AND seq>?',(ctx.PILOT,job['through_seq'])).fetchone()[0]
+        fresh_count=db.execute("SELECT count(*) FROM context_messages WHERE chat=? AND seq>? AND json_extract(payload,'$.backfill') IS NOT 1",(ctx.PILOT,job['through_seq'])).fetchone()[0]
         if kind!='direct' or fresh_count>2 or now-job['created']>120:
             return '有新消息，等待下一批重新判断'
     dt=datetime.datetime.fromtimestamp(now,BEIJING);quiet=dt.hour>=23 and dt.minute>=30 or dt.hour<6
@@ -67,19 +84,13 @@ def gate(db,job,result,now=None):
         last=db.execute("SELECT max(created) FROM proactive_attempts WHERE kind='direct'").fetchone()[0]
         if last is not None and now-last<20:return '主动发言冷却中'
     elif kind=='ambient':
-        # Hourly cap: at most 2 ambient interjections per hour.
-        recent_ambient=[r[0] for r in db.execute("SELECT created FROM proactive_attempts WHERE kind='ambient' AND created>? ORDER BY created DESC",(now-3600,))]
-        if len(recent_ambient)>=2:return '主动插话已达每小时上限'
-        # Backoff when previous ambient interjections got no follow-up within 5 minutes (10m -> 20m -> 40m).
-        past=[r[0] for r in db.execute("SELECT created FROM proactive_attempts WHERE kind='ambient' ORDER BY created DESC LIMIT 3")]
-        if past:
-            ignored=0
-            for ts in past:
-                replied=has_followup(db,ts)
-                if replied:break
-                ignored+=1
-            cooldown=min(2400,600*(2**min(max(ignored-1,0),2)))
-            if now-past[0]<cooldown:return '主动发言冷却中'
+        if group_config.lively_chat():
+            last=db.execute("SELECT max(created) FROM proactive_attempts WHERE kind='ambient'").fetchone()[0]
+            if last is not None and now-last<45:return '主动发言冷却中'
+            # In the small support group, let the model judge conversational fit.
+            return None
+        if ambient_throttled := ambient_limit(db,now):
+            return ambient_throttled
         # Don't interrupt a tight two-person back-and-forth exchange.
         last4=db.execute('SELECT payload FROM context_messages WHERE chat=? AND seq<=? ORDER BY seq DESC LIMIT 4',(ctx.PILOT,job['through_seq'])).fetchall()
         if len(last4)==4:

@@ -11,11 +11,14 @@ def runtime_files():
     background=('docs/项目支持组/后台背景.md' if group_config.BACKGROUND=='docs/项目支持组/协作规则.md' else group_config.BACKGROUND)
     return [group_config.CONFIG.get('soul','docs/SOUL.example.md'),'docs/后台有效规则.md',background]
 
-def revision():
+def revision(snapshot=None):
     h=hashlib.sha256()
     h.update(json.dumps(group_config.CONFIG,sort_keys=True).encode())
     for name in dict.fromkeys(FILES+runtime_files()):
         h.update(name.encode());h.update((ROOT/name).read_bytes())
+    import workspace_context
+    ws_digest=workspace_context.snapshot_digest(snapshot=snapshot)
+    if ws_digest:h.update(b'ws:');h.update(ws_digest.encode())
     return h.hexdigest()[:16]
 
 def setup(db):
@@ -32,7 +35,7 @@ def validate_questions(db,items,through):
         seq=item['root_seq'];summary=item['summary']
         if type(seq)!=int or not 0<seq<=through:raise ValueError('question outside range')
         if not isinstance(summary,str) or not 0<len(summary)<=240:raise ValueError('invalid question summary')
-        if not db.execute('SELECT 1 FROM context_messages WHERE chat=? AND seq=?',(c.PILOT,seq)).fetchone():raise ValueError('question source missing')
+        if not db.execute("SELECT 1 FROM context_messages WHERE chat=? AND seq=? AND json_extract(payload,'$.backfill') IS NOT 1",(c.PILOT,seq)).fetchone():raise ValueError('question source missing')
 
 def save_questions(db,items):
     for item in items:

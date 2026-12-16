@@ -4,6 +4,20 @@ import context_store as c
 import shadow
 
 class PromptEfficiency(unittest.TestCase):
+    def test_support_chat_style_is_group_local(self):
+        from unittest.mock import patch
+        import conversation_state as state
+        import group_config
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory=sqlite3.Row
+            c.setup(db);shadow.setup(db);b.setup(db)
+            job=dict(kind='shadow',through_seq=0,payload='{}')
+            for group,active in [('项目支持组/后台背景',True),('自动化群后台',False)]:
+                with patch.object(group_config,'BACKGROUND',f'docs/{group}.md'):
+                    prompt,_,_=b.build_conversation(db,job)
+                    self.assertEqual('本群闲聊偏好' in prompt,active)
+        db.close()
+
     def test_identical_messages_only(self):
         msg={'id':'om_a','archive_seq':1,'text':'原文','sender':'a'}
         changed=dict(msg,text='不同预览')
@@ -41,6 +55,8 @@ class PromptEfficiency(unittest.TestCase):
         soul=(state.ROOT/state.runtime_files()[0]).read_text()
         self.assertEqual(prompt.count(soul),1)
         self.assertIn('后台有效规则',prompt)
+        self.assertIn('群附件不自动下载',prompt)
+        self.assertIn('飞书文档链接',prompt)
         self.assertLess(prompt.index(soul),prompt.index('文件 docs/后台有效规则.md'))
         self.assertIn('owner: "刚开完会"',prompt)
         self.assertIn('[我 ',prompt)

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>能工智人 · 项目支持组</title>
+<title>群助手 · 项目支持组</title>
 <style>
 :root{
   --bg:#ffffff;
@@ -84,6 +84,15 @@ button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-vis
   outline:2px solid var(--blue);outline-offset:2px;
 }
 
+#alerts{display:flex;flex-wrap:wrap;gap:4px 20px;margin-bottom:12px}
+#alerts:empty{display:none}
+#alerts details{margin:0;max-width:100%}
+#alerts details[open]{width:100%}
+#alerts .active summary{color:var(--red)}
+#alerts .review summary{color:var(--yellow)}
+#alerts .history summary{color:var(--muted)}
+#alerts .issue-list{background:var(--surface);border-radius:10px;padding:6px 14px;max-height:240px;overflow:auto}
+#alerts .issue-list div{padding:5px 0;font-size:13px;color:var(--muted)}
 /* Toast notice */
 #notice{
   margin:0 0 16px;padding:10px 14px;border-radius:var(--radius-sm);
@@ -255,29 +264,33 @@ a:hover{text-decoration:underline;text-underline-offset:3px}
     </div>
   </div>
 
+  <div id="alerts" role="status"></div>
   <div id="notice" role="status"></div>
 
   <div class="grid">
     <main>
-      <section class="composer" aria-label="和当前群机器人私聊">
+      <section class="composer" aria-label="交代当前群机器人">
         <div class="composer-head">
-          <h2>跟它说一句</h2>
-          <span class="hint">只在这里聊，不发到群里</span>
+          <h2>交代机器人</h2>
+          <span class="hint">私下交代；勾选“允许本条发群”或说“直接发 / 发群里”就会发到群里</span>
         </div>
         <textarea id="input" aria-label="输入要对机器人说的话" placeholder="比如：这周先少插话，重点盯上线进度"></textarea>
         <div class="composer-foot">
-          <label class="check"><input type="checkbox" id="persistent" checked> 以后都按这条做</label>
+          <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+            <label class="check"><input type="checkbox" id="allowSend"> 允许本条发群</label>
+            <label class="check"><input type="checkbox" id="persistent"> 以后都按这条做</label>
+          </div>
           <button id="compose" class="primary" type="button">发送</button>
         </div>
         <div id="guidance" class="rules-strip"></div>
         <details id="chatHistory">
-          <summary>私聊记录</summary>
+          <summary>交代记录</summary>
           <div class="toolbar" style="margin-top:10px">
             <div class="toolbar-left">
-              <input id="privateSearch" class="search-input" type="search" placeholder="搜私聊内容">
+              <input id="privateSearch" class="search-input" type="search" placeholder="搜索交代记录">
             </div>
             <div class="toolbar-right">
-              <button id="cleanPrivate" class="danger-subtle" type="button">清理旧私聊</button>
+              <button id="cleanPrivate" class="danger-subtle" type="button">清理旧记录</button>
             </div>
           </div>
           <div id="privateChat"></div>
@@ -374,9 +387,28 @@ const pagerState={
 
 function el(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
 function notify(text,error=false){const n=document.querySelector('#notice');n.textContent=text;n.className=error?'error':''}
-async function api(path,data){
-  const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{'X-Panel-Token':token,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined});
+let sessionToken=token,renewal=null;
+async function renewSession(){
+  const page=await fetch('/panel',{cache:'no-store',mode:'same-origin',redirect:'error'});
+  if(!page.ok)throw Error('无法连接本群后台');
+  const match=(await page.text()).match(/^const token="([A-Za-z0-9_-]{43})";$/m);
+  if(!match)throw Error('请重新加载管理页');
+  sessionToken=match[1];
+  signature='';
+}
+async function api(path,data,retried=false){
+  const used=sessionToken;
+  const r=await fetch('/api/'+path,{method:data?'POST':'GET',headers:{'X-Panel-Token':used,'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,mode:'same-origin',redirect:'error'});
   const d=await r.json();
+  if(r.status===403&&d.error==='unauthorized'){
+    if(retried)throw Error('连接已失效，请重新加载管理页');
+    if(used===sessionToken){
+      if(!renewal)renewal=renewSession().finally(()=>{renewal=null});
+      await renewal;
+    }
+    if(data)throw Error('后台连接已更新，这次操作没有执行，请重新提交');
+    return api(path,undefined,true);
+  }
   if(!r.ok)throw Error(d.error||'请求失败');
   return d;
 }
@@ -547,15 +579,25 @@ async function loadPrivate(){
     const qs=new URLSearchParams({kind:'private',q:s.q,page:String(s.page),page_size:String(s.pageSize)});
     const res=await api('records?'+qs.toString());
     const box=document.querySelector('#privateChat');box.replaceChildren();
-    if(!res.items.length){box.append(el('p','没有私聊记录','reason-text'));renderPager(document.querySelector('#privatePager'),res,()=>{});return}
+    if(!res.items.length){box.append(el('p','没有交代记录','reason-text'));renderPager(document.querySelector('#privatePager'),res,()=>{});return}
     for(const j of res.items){
       const pair=el('div',undefined,'bubble-pair');
       pair.append(el('div','你 · '+fmtTime(j.created)+'：'+(j.input?.text||''),'bubble-user'));
-      pair.append(el('div',j.result?.draft||(j.error?'没处理成功：'+j.error:j.state==='done'?'已收到':'正在回复…'),'bubble-bot'));
+      const status=j.send?.state;
+      if(j.result?.group_message){
+        const label=status==='sent'?'已发到本群':status==='sending'?'正在发送':status==='unconfirmed'?'发送结果未确认，请先核查，未重复发送':j.error?'发送未完成：'+j.error:'正在准备发送';
+        pair.append(el('div',label,'bubble-bot'),el('p',j.send?.text||j.result.group_message,'reason-text'));
+      }else if(!j.handoff){pair.append(el('div',j.result?.draft||(j.error?'没处理成功：'+j.error:j.state==='done'?'已收到':'正在回复…'),'bubble-bot'));}
+      if(j.handoff){
+        const h=j.handoff;
+        const label=({sent:'已发到本群',sending:'正在发送',unconfirmed:'发送待核验'})[h.delivery]||
+          (h.error?'需要核查':h.state==='done'?'后台结论 · 未发送':h.state==='proposed'?'待派发':'正在处理');
+        pair.append(el('div',label,'bubble-bot'),el('p',h.error||h.text||'','reason-text'));
+      }
       box.append(pair);
     }
     renderPager(document.querySelector('#privatePager'),res,p=>{pagerState.private.page=p;loadPrivate()});
-  }catch(e){notify('加载私聊记录失败：'+e.message,true)}
+  }catch(e){notify('加载交代记录失败：'+e.message,true)}
 }
 
 bindSearch('#jobsSearch','jobs',loadJobs);
@@ -574,15 +616,37 @@ document.querySelector('#cleanMessages').onclick=async()=>{
   catch(e){notify(e.message,true)}
 };
 document.querySelector('#cleanPrivate').onclick=async()=>{
-  if(!confirm('清理更早的私聊记录，只保留最近 10 条吗？（定好的规矩不会被删）'))return;
+  if(!confirm('清理更早的交代记录，只保留最近 10 条吗？（定好的规矩不会被删）'))return;
   try{const r=await api('cleanup',{target:'private',keep:10});notify(`已清理 ${r.deleted} 条旧私聊。`);pagerState.private.page=1;await loadPrivate()}
   catch(e){notify(e.message,true)}
 };
 
+let lastIssues='';
+function renderIssues(issues){
+  const box=document.querySelector('#alerts');
+  if(!box||!issues)return;
+  const sig=JSON.stringify(issues);
+  if(sig===lastIssues)return;
+  lastIssues=sig;
+  for(const [key,label] of [['active','需留意'],['review','待核对'],['history','近 24 小时历史异常']]){
+    const rows=issues[key]||[];
+    let section=box.querySelector('.'+key);
+    if(!rows.length){section?.remove();continue}
+    if(!section){
+      section=el('details',undefined,key);
+      section.append(el('summary'),el('div',undefined,'issue-list'));
+      box.append(section);
+    }
+    section.firstChild.textContent=label+' · '+rows.length+' 条';
+    section.lastChild.replaceChildren(...rows.map(r=>el('div',
+      (r.time?fmtTime(r.time)+'  ·  ':'')+r.title+'  ·  '+r.note)));
+  }
+}
 async function refresh(){
   if(busy||document.activeElement?.closest('#jobs textarea, #work textarea, #artifacts textarea, #artifacts input, #artifacts select'))return;
   try{
     const d=await api('state');
+    renderIssues(d.issues);
     paused=d.paused;proactive=!!d.settings.proactive;peopleMap=d.people||{};
     const st=document.querySelector('#status'),stText=document.querySelector('#statusText');
     st.className='status-badge '+(paused?'paused':proactive?'live':'quiet');
@@ -686,19 +750,23 @@ async function refresh(){
 
     // Work handoffs
     const works=document.querySelector('#work');works.replaceChildren();
-    document.querySelector('#workCount').textContent=d.work.filter(w=>w.status==='proposed'||w.status==='active').length;
+    document.querySelector('#workCount').textContent=d.work.filter(w=>['proposed','opening','launching','active'].includes(w.status)).length;
     if(!d.work.length)works.append(el('div','暂无需要外派的重活','empty'));
-    const wLabels={proposed:'待派发',opening:'正在建会话',active:'处理中',returned:'已交回结论',cancelled:'已结束',error:'需核查'};
+    const wLabels={proposed:'待派发',opening:'等待派发',launching:'正在启动',expired:'候选已过期',active:'处理中',returned:'已交回结论',cancelled:'已结束',error:'需核查'};
     for(const w of d.work){
       const card=el('article',undefined,'item');
       const meta=el('div',undefined,'item-meta');
-      meta.append(el('span',wLabels[w.status]||w.status,'tag '+(w.status==='returned'?'green':w.status==='proposed'?'yellow':'blue')));
+      meta.append(el('span',w.held?'已暂停外发 · '+wLabels[w.status]:wLabels[w.status]||w.status,'tag '+(w.status==='returned'?'green':w.status==='proposed'?'yellow':'blue')));
       card.append(meta,el('p',w.title,'draft-text'));
       const row=el('div',undefined,'btn-row');
-      if(w.thread){const a=el('a','打开工作会话');a.href='codex://threads/'+w.thread;row.append(a)}
-      if(w.status==='proposed'){const btn=el('button','派出去做','primary sm');btn.type='button';btn.onclick=async()=>{btn.disabled=true;try{await api('work',{id:w.id});notify('正在建立独立工作会话，群里其他话题照常回应。');await refresh()}catch(e){notify(e.message,true);btn.disabled=false}};row.append(btn)}
+      if(w.thread&&!w.temporary){const a=el('a','打开工作会话');a.href='codex://threads/'+w.thread;row.append(a)}
+      if(w.status==='proposed'){const btn=el('button','派出去做','primary sm');btn.type='button';btn.onclick=async()=>{btn.disabled=true;try{await api('work',{id:w.id});notify('已派发，完成后由本群机器人整理。');await refresh()}catch(e){notify(e.message,true);btn.disabled=false}};row.append(btn)}
       if(row.children.length)card.append(row);
       if(w.result){card.append(el('p',w.result.summary,'reason-text'));if(w.result.followups.length)card.append(el('p','后续：'+w.result.followups.join('；'),'reason-text'));for(const link of w.result.links){const a=el('a',link);a.href=link;a.target='_blank';a.rel='noopener noreferrer';card.append(a,el('br'))}}
+      if(w.composition){
+        const status=w.send_status==='sent'?'已发群':w.send_status==='unconfirmed'?'发送待核验':w.send_status==='sending'?'发送中':w.composition==='done'?'留在后台':w.composition==='error'?'整理失败':'机器人整理中';
+        card.append(el('p',status+(w.reply?' · '+w.reply:''),'draft-text'));
+      }
       if(w.error)card.append(el('p',w.error,w.status==='cancelled'?'reason-text':'error-text'));
       works.append(card);
     }
@@ -714,10 +782,11 @@ document.querySelector('#pause').onclick=async()=>{try{await api('pause',{paused
 document.querySelector('#refresh').onclick=()=>{signature='';refresh();if(activeTab==='jobs')loadJobs();if(activeTab==='messages')loadMessages()};
 document.querySelector('#proactive').onclick=async()=>{try{await api('proactive',{enabled:!proactive});notify(!proactive?'已开启主动插话（只对新消息生效）。':'已关闭主动插话，被 @ 仍正常回。');await refresh()}catch(e){notify(e.message,true)}};
 document.querySelector('#saveLesson').onclick=async()=>{const e=document.querySelector('#lessonInput');try{await api('lesson',{text:e.value});e.value='';notify('已记进本群备忘。');await refresh()}catch(err){notify(err.message,true)}};
+let operatorRequest=null;
 document.querySelector('#compose').onclick=async()=>{
-  const b=document.querySelector('#compose'),input=document.querySelector('#input'),keep=document.querySelector('#persistent').checked;
+  const b=document.querySelector('#compose'),input=document.querySelector('#input'),keep=document.querySelector('#persistent').checked,allowSend=document.querySelector('#allowSend').checked;
   b.disabled=true;
-  try{await api('operator',{text:input.value,persistent:keep});input.value='';document.querySelector('#chatHistory').open=true;notify(keep?'已记成规矩，机器人正在回复。':'已发给它，只在这里回。');pagerState.private.page=1;await refresh();await loadPrivate()}
+  try{if(!operatorRequest||operatorRequest.text!==input.value||operatorRequest.persistent!==keep||operatorRequest.allow_send!==allowSend)operatorRequest={text:input.value,persistent:keep,allow_send:allowSend,request_id:crypto.randomUUID()};await api('operator',operatorRequest);operatorRequest=null;input.value='';document.querySelector('#allowSend').checked=false;document.querySelector('#chatHistory').open=true;notify('已交代，处理结果会显示在这里。');pagerState.private.page=1;await refresh();await loadPrivate()}
   catch(e){notify(e.message,true)}finally{b.disabled=false}
 };
 
@@ -743,7 +812,7 @@ async function refreshUsage(){
     box.append(table([['今天',t],['近 7 天',w]]));
     box.append(el('p',`近 7 天保持安静 ${w.silence} 次 · 失败 ${w.failed} 次 · 缓存已含在输入 token 内`,'reason-text'));
     const more=el('details');more.append(el('summary','按来源与日期明细'));
-    const kindNames={at:'被 @',shadow:'自动判断',operator:'这里私聊',probe:'自检',compact:'记忆整理'};
+    const kindNames={at:'被 @',shadow:'自动判断',operator:'后台交代',probe:'自检',compact:'记忆整理'};
     more.append(table(Object.entries(d.by_kind).map(([k,v])=>[kindNames[k]||k,v])),table(d.days.map(v=>[v.date,v])));
     box.append(more);
   }catch(e){box.replaceChildren(el('p','统计暂时没拉到，点下方重试。','error-text'))}

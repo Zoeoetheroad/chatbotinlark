@@ -38,6 +38,18 @@ class BackgroundTests(unittest.TestCase):
         r=self.result();r['answered_roots']=[1]
         with self.assertRaises(ValueError):b.validate(self.db,j,r)
         with self.assertRaises(ValueError):b.validate(self.db,dict(j,kind='probe'),self.result())
+    def test_unsolicited_contribution_in_both_group_prompts(self):
+        job=self.job('shadow','discussion')
+        for lively,path in [(True,'docs/项目支持组/后台背景.md'),(False,'docs/自动化群后台.md')]:
+            with patch.object(b.group_config,'BACKGROUND',path), patch.object(b.group_config,'lively_chat',return_value=lively):
+                prompt,_,_=b.build_conversation(self.db,job)
+                self.assertIn('公开业务讨论和闲聊都可以加入',prompt)
+                self.assertIn('不猜实际情况',prompt)
+                self.assertNotIn('没被问到就不插话',prompt)
+                self.assertNotIn('没人问就',prompt)
+                if not lively:self.assertIn('主动参与，哪怕没有人向你提问',prompt)
+                self.assertIn('公开闲聊优先自然参与' if lively else '无需等人问你',prompt)
+
     def test_shadow_and_pause_do_not_send(self):
         j=self.done('shadow')
         with patch.object(b,'cli_json') as api:b.send(self.db,j['id']);api.assert_not_called()

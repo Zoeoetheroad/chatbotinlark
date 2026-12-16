@@ -17,6 +17,12 @@ class AutoTaskTests(unittest.TestCase):
         self.db.execute('UPDATE bg_jobs SET through_seq=?,created=? WHERE id=?',(seq,j['created'],j['id']));self.db.commit()
         item=dict(title='整理材料',body='整理材料并提交',assignee='ou_example_8',due='2026-12-15T17:00+08:00',evidence=[dict(seq=seq,quote=quote)])
         return j,item
+    def test_no_task_from_backfill(self):
+        j,item=self.fixture()
+        self.db.execute("UPDATE context_messages SET payload=json_set(payload,'$.backfill',1) WHERE mid='om_assignment'")
+        with self.assertRaisesRegex(ValueError,'历史补收'):
+            a.validated(self.db,j,[item])
+
     def test_assignment_auto_queued_and_idempotent_across_titles(self):
         j,item=self.fixture();rev=resident.revision(self.db)
         a.propose(self.db,j,{'tasks':[item]},rev)

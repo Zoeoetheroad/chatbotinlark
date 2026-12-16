@@ -8,6 +8,11 @@ import shadow
 
 
 class RunnerAndTurnsTests(unittest.TestCase):
+    def test_codex_options(self):
+        self.assertEqual(runner.group_config.codex_options({}), [])
+        self.assertEqual(runner.group_config.codex_options(dict(model="gpt-6.3-astra", effort="medium")),
+                         ["-m", "gpt-6.3-astra", "-c", 'model_reasoning_effort="medium"'])
+
     def setUp(self):
         self.db = sqlite3.connect(':memory:')
         self.db.row_factory = sqlite3.Row

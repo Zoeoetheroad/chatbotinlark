@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import lark_transport
+import sys
+import catchup
 """Local Feishu inbox -> existing Codex desktop chat. No automatic group sends."""
 import datetime, fcntl, json, logging, os, pathlib, queue, re, signal, sqlite3, subprocess, threading, time
 import context_store
@@ -84,7 +86,7 @@ def pack(msg):
 
 def compact_message(message):
     result = {'id': message['id'], 'from': message.get('sender'), 'at': message.get('time')}
-    for key in ('text', 'content', 'preview', 'truncated', 'deleted'):
+    for key in ('text', 'content', 'preview', 'truncated', 'deleted', 'backfill'):
         if key in message: result[key] = message[key]
     if message.get('type') != 'text': result['type'] = message.get('type')
     if message.get('sender_type') not in (None, 'user'): result['sender_type'] = message['sender_type']
@@ -243,6 +245,7 @@ def main():
     db = database()
     panel_server = background.start(STOP)
     threading.Thread(target=worker_runtime.run,args=(STOP,worker,lambda:worker_runtime.recover_kind('inbox')), daemon=True).start()
+    threading.Thread(target=catchup.run,args=(sys.modules[__name__],STOP),daemon=True,name='history-repair').start()
     if group_config.WORKER_ONLY:
         LOG.info('group worker ready chat=%s port=%s',context_store.PILOT,group_config.PORT)
         STOP.wait()

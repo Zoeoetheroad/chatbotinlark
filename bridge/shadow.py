@@ -67,7 +67,7 @@ def next_wake_delay(db, now=None):
     return max(0.0, min(by_idle, by_max))
 
 
-IDLE_WAIT = 45
+IDLE_WAIT = 15 if c.group_config.lively_chat() else 45
 HOT_IDLE_WAIT = 8
 HOT_WINDOW = 180
 MAX_WAIT = 180
@@ -115,7 +115,7 @@ def recover(db, restore_orphans=True):
                 db.execute("UPDATE shadow_batches SET state='queued' WHERE id=?",(bid,))
                 continue
             if not job:
-                db.execute('INSERT OR IGNORE INTO shadow_pending(seq,received) SELECT seq,? FROM context_messages WHERE chat=? AND seq>? AND seq<=?',(created,c.PILOT,max(after,cursor),through))
+                db.execute("INSERT OR IGNORE INTO shadow_pending(seq,received) SELECT seq,? FROM context_messages WHERE chat=? AND seq>? AND seq<=? AND json_extract(payload,'$.backfill') IS NOT 1",(created,c.PILOT,max(after,cursor),through))
             db.execute("UPDATE shadow_batches SET state=? WHERE id=?",('done' if job and job[0]=='done' else 'error',bid))
         db.commit()
     except Exception:
@@ -125,14 +125,14 @@ def recover(db, restore_orphans=True):
 
 def prompt(db, batch):
     batch_id,after,through=batch
-    rows=db.execute('SELECT seq,payload FROM context_messages WHERE chat=? AND seq>? AND seq<=? ORDER BY seq DESC LIMIT 40',(c.PILOT,after,through)).fetchall()
+    rows=db.execute("SELECT seq,payload FROM context_messages WHERE chat=? AND seq>? AND seq<=? AND json_extract(payload,'$.backfill') IS NOT 1 ORDER BY seq DESC LIMIT 40",(c.PILOT,after,through)).fetchall()
     messages=[];size=0
     for seq,raw in rows:
         item=c.preview(seq,raw,1600);length=len(json.dumps(item,ensure_ascii=False))
         if size+length>8000:break
         messages.append(item);size+=length
     messages.reverse()
-    total=db.execute('SELECT count(*) FROM context_messages WHERE chat=? AND seq>? AND seq<=?',(c.PILOT,after,through)).fetchone()[0]
+    total=db.execute("SELECT count(*) FROM context_messages WHERE chat=? AND seq>? AND seq<=? AND json_extract(payload,'$.backfill') IS NOT 1",(c.PILOT,after,through)).fetchone()[0]
     recent=[]; recent_size=0
     for seq,raw in db.execute('SELECT seq,payload FROM context_messages WHERE chat=? AND seq<=? ORDER BY seq DESC LIMIT 8',(c.PILOT,after)):
         item=c.preview(seq,raw,1000);length=len(json.dumps(item,ensure_ascii=False))

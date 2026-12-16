@@ -6,7 +6,7 @@ import group_config
 from zoneinfo import ZoneInfo
 
 PEOPLE=group_config.PEOPLE
-CLI='/usr/local/bin/lark-cli';PROFILE=group_config.CONFIG.get('profile','cli_example_profile')
+CLI='/usr/local/bin/lark-cli';PROFILE=group_config.CONFIG.get('profile','cli_example_1')
 
 SCHEMA={'anyOf':[{'type':'null'},{'type':'object','additionalProperties':False,'required':['kind','title','body','assignee','due'], 'properties':{'kind':{'type':'string','enum':['document','task']},'title':{'type':'string'},'body':{'type':'string'},'assignee':{'type':'string'},'due':{'type':'string'}}}]}
 

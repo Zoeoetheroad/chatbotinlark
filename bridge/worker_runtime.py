@@ -29,7 +29,7 @@ def recover_kind(kind):
             db.execute("UPDATE bg_jobs SET state='error',error='工作线程中断；未自动重试' WHERE state='running' AND kind!='compact'")
             db.execute("UPDATE bg_sends SET state='unconfirmed' WHERE state='sending'")
         elif kind=='work':
-            db.execute("UPDATE work_items SET status='error',error='派发线程中断；请核查已有会话，未自动重试' WHERE status='opening'")
+            db.execute("UPDATE work_items SET status='error',error='派发线程中断；请核查已有会话，未自动重试' WHERE status IN ('opening','launching','active')")
         elif kind=='artifacts':
             db.execute("UPDATE artifacts SET status='unconfirmed',error='创建线程中断；未自动重试' WHERE status='creating'")
             db.execute("UPDATE artifacts SET status='share_unconfirmed',error='发送线程中断；未自动重试' WHERE status='sharing'")

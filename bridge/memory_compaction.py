@@ -186,6 +186,8 @@ def format_timeline(db, messages, min_seq=None, max_seq=None):
         stamp = dt.strftime('%m-%d %H:%M') if dt else '--:--'
         sender = item.get('sender', '')
         name = artifacts.PEOPLE.get(sender) or (f'群友({sender[-6:]})' if sender else '未知')
+        if item.get('backfill'):
+            name = '【历史补收】' + name
         seq = item.get('archive_seq')
         entries.append((ts, 0, seq or 0, f'[#{seq} {stamp}] {name}: {_single_line_quoted(readable_text(item))}'))
 
@@ -222,6 +224,8 @@ def build_turns(db, messages, min_seq=None, max_seq=None):
         stamp = dt.strftime('%m-%d %H:%M') if dt else '--:--'
         sender = item.get('sender', '')
         name = artifacts.PEOPLE.get(sender) or (f'群友({sender[-6:]})' if sender else '未知')
+        if item.get('backfill'):
+            name = '【历史补收】' + name
         seq = item.get('archive_seq')
         line = f'[#{seq} {stamp}] {name}: {_single_line_quoted(readable_text(item))}'
         events.append((ts, 0, seq or 0, 'user', line))

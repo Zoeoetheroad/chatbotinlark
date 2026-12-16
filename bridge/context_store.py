@@ -35,7 +35,7 @@ def preview(seq, raw, limit=2500):
     if len(raw) <= limit:
         return dict(obj, archive_seq=seq)
     return {'archive_seq': seq, 'id':obj['id'], 'sender':obj.get('sender'), 'time':obj.get('time'),
-            'type':obj.get('type'), 'truncated':True, 'preview':raw[:limit],
+            'type':obj.get('type'), 'backfill':obj.get('backfill',False), 'truncated':True, 'preview':raw[:limit],
             'note':'超长正文仅预览；用本地分页工具按 seq 和 offset 读取原文。'}
 
 def context(db, chat, trigger_seq):

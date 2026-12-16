@@ -47,8 +47,7 @@ def _run_codex(system_prompt, messages, schema, stop, timeout, cfg):
             '--disable', 'browser_use', '--disable', 'in_app_browser', '--json',
             '--output-schema', str(schema_path), '--output-last-message', str(out_path), '-C', tmp, '-',
         ]
-        if cfg.get('model'):
-            args[2:2] = ['-m', str(cfg['model'])]
+        args[2:2] = group_config.codex_options(cfg)
         with tempfile.TemporaryFile(mode='w+b') as stdout, tempfile.TemporaryFile(mode='w+b') as stderr:
             proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
             started = time.monotonic()

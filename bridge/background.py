@@ -1,12 +1,13 @@
 import lark_transport
 """Headless pilot worker and loopback-only operator panel. No desktop queue."""
-import datetime,json,os,pathlib,sqlite3,subprocess,tempfile,time,threading,secrets,hashlib
+import re,datetime,json,os,pathlib,sqlite3,subprocess,tempfile,time,threading,secrets,hashlib
 from urllib.parse import urlsplit,parse_qs
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import context_store as ctx
 import conversation_state as state
 import shadow
 import workitems
+import review_flow
 import resident
 import artifacts
 import group_config
@@ -14,7 +15,9 @@ import auto_tasks
 import memory_compaction
 import runner
 import worker_runtime
+import operator_commands
 import usage_monitor
+import workspace_context
 BASE=pathlib.Path(__file__).resolve().parent
 PORT=group_config.PORT
 TOKEN=secrets.token_urlsafe(32)
@@ -33,6 +36,8 @@ SCHEMA['properties']['artifact']=artifacts.SCHEMA
 SCHEMA['required']+=['participation','reply_to_seq','artifact']
 SCHEMA['properties']['tasks']=auto_tasks.SCHEMA
 SCHEMA['required'].append('tasks')
+SCHEMA['properties']['group_message']={'anyOf':[{'type':'string'},{'type':'null'}]}
+SCHEMA['required'].append('group_message')
 BASE_FIELDS={'action','reason','draft','sources','questions','answered_roots'}
 
 def connect():
@@ -40,6 +45,9 @@ def connect():
 
 def setup(db):
     db.executescript('''
+    CREATE TABLE IF NOT EXISTS review_approvals(source_job INTEGER PRIMARY KEY,owner_job INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS reply_holds(source_job INTEGER PRIMARY KEY,owner_job INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS send_checks(job INTEGER PRIMARY KEY,target TEXT,roots TEXT,started REAL,tries INTEGER DEFAULT 0,due REAL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS bg_control (id INTEGER PRIMARY KEY CHECK(id=1), paused INTEGER NOT NULL);
     INSERT OR IGNORE INTO bg_control VALUES(1,0);
     CREATE TABLE IF NOT EXISTS bg_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, through_seq INTEGER NOT NULL, target TEXT, batch INTEGER, state TEXT NOT NULL DEFAULT 'queued', result TEXT, revision TEXT, error TEXT, usage TEXT, created REAL NOT NULL, updated REAL NOT NULL);
@@ -61,6 +69,44 @@ def enqueue(db,key,kind,payload,through,target=None,batch=None):
 def observation_enabled(db):
     return (not db.execute('SELECT paused FROM bg_control WHERE id=1').fetchone()[0]
             and bool(db.execute('SELECT proactive FROM resident_settings WHERE id=1').fetchone()[0]))
+
+def enqueue_operator(db,text,persistent=False,request_id=None,allow_send=False):
+    if not isinstance(text,str) or not 0<len(text.strip())<=4000:raise ValueError('请输入1–4000字')
+    if type(persistent)!=bool:raise ValueError('invalid persistent')
+    if type(allow_send)!=bool:raise ValueError('invalid allow_send')
+    if request_id is not None and (not isinstance(request_id,str) or not 8<=len(request_id)<=100):raise ValueError('invalid request id')
+    key='operator:'+ (request_id or secrets.token_hex(16))
+    previous=db.execute('SELECT id,payload FROM bg_jobs WHERE key=?',(key,)).fetchone()
+    if previous:
+        if json.loads(previous['payload']).get('text')!=text:raise ValueError('请求编号已被其他内容使用')
+        return previous['id']
+    can_send=(allow_send and not operator_commands.has_send_veto(text)) or operator_commands.authorizes_group_send(text)
+    # One-off send approval is never promoted into permanent guidance.
+    persistent=persistent and not can_send
+    if persistent:
+        with SEND_LOCK:resident.add_guidance(db,text)
+    n=db.execute('SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=?',(ctx.PILOT,)).fetchone()[0]
+    with SEND_LOCK, db:
+        if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
+        now=time.time()
+        payload=dict(text=text,persistent=persistent,can_send=can_send,allow_send=allow_send,send_policy=1)
+        cur=db.execute("INSERT OR IGNORE INTO bg_jobs(key,kind,payload,through_seq,created,updated) VALUES (?,'operator',?,?,?,?)",
+                       (key,json.dumps(payload,ensure_ascii=False),n,now,now))
+        if not cur.rowcount:
+            old=db.execute('SELECT id,payload FROM bg_jobs WHERE key=?',(key,)).fetchone()
+            if json.loads(old[1])['text']!=text:raise ValueError('请求编号已被其他内容使用')
+            return old[0]
+        jid=cur.lastrowid
+        if re.search(r'先等|等等|别发|先不发|不用发|不要发|暂停发送|暂缓|别回|不要回|先留着|再看.{0,5}(?:另一|新版|版本)',text):
+            # Revoke pending approvals before model work, including in-flight compositions.
+            db.execute('''INSERT OR IGNORE INTO reply_holds SELECT j.id,? FROM bg_jobs j
+                LEFT JOIN work_items w ON w.source_job=j.id
+                WHERE j.id<? AND j.created>=? AND j.key NOT LIKE 'work-return:%'
+                AND (j.state IN ('queued','running') OR w.id IS NOT NULL OR (j.state='done' AND json_extract(j.result,'$.action')='reply'))
+                AND NOT EXISTS(SELECT 1 FROM bg_sends WHERE job=j.id OR job=w.result_job)''',(jid,jid,now-1800))
+            db.execute('DELETE FROM work_publications WHERE job IN (SELECT result_job FROM work_items JOIN reply_holds ON reply_holds.source_job=work_items.source_job)')
+    WAKE_WORKER.set()
+    return jid
 
 def claim(db):
     db.execute('BEGIN IMMEDIATE')
@@ -92,7 +138,8 @@ def compact_material(data):
 
 def build_conversation(db,job):
     """Build (system_prompt, native_multi_turn_messages, revision) for high prefix cache hit rate."""
-    rev=resident.revision(db)
+    ws_snap=workspace_context.load_snapshot()
+    rev=resident.revision(db,ws_snap)
     current_files=state.runtime_files()
     rules='\n\n'.join('文件 '+name+'\n'+(state.ROOT/name).read_text() for name in current_files)
     mem_state,recent,omitted=memory_compaction.active_messages(db,job['through_seq'])
@@ -106,14 +153,15 @@ def build_conversation(db,job):
     instructions=('你是「'+group_config.NAME+'」里的平级同事（飞书群后台）。'
                   '说话和判断以完整 SOUL 为底色，结合本群背景与后台有效规则，最终只输出符合 schema 的 JSON。'
                   'draft 是直接发进群（或管理页私聊）的话，像同事随手打的字：短、准、不演，按 SOUL 说人话；reason 留给后台看。'
-                  '主动场合没什么非说不可的，silence 本身就是好回答。')
+                  + ('本群公开闲聊优先自然参与，征求意见、投票、邀约时可以主动表态，无需实际到场。不要替真人报名。业务判断仍须有依据。'
+                     if group_config.lively_chat() else '公开讨论里有依据、有新信息或能问清关键分歧时主动接一句，无需等人问你。'))
     # Segment 1 (low-frequency stable group metadata, deterministic key order for prefix caching).
     stable_group={
         'group':{'id':ctx.PILOT,'name':group_config.NAME},
         'known_people':artifacts.PEOPLE,
         'people_aliases':{k:v for k,v in group_config.ALIASES.items() if k in artifacts.PEOPLE},
         'owner_guidance':resident.guidance(db),
-        'group_lessons':[m['text'] for m in workitems.memory(db)],
+        'group_lessons':[m['text'] for m in workitems.memory(db,public_only=True)],
     }
     summary_block=''
     if mem_state['summary']:
@@ -147,12 +195,22 @@ def build_conversation(db,job):
         'existing_artifacts':[{k:a[k] for k in ('id','kind','title','assignee','due','status','url','task_state')} for a in all_artifacts],
         'recent_context':recent,
     }
+    if ws_snap:
+        dynamic['approved_workspace_material']=ws_snap
     works=workitems.snapshot(db)
-    dynamic['active_work']=[{'id':w['id'],'title':w['title'],'status':w['status'],'sources':json.loads(db.execute('SELECT result FROM bg_jobs WHERE id=?',(w['source_job'],)).fetchone()[0]).get('sources',[])} for w in works if w['status'] in ('opening','active')]
-    dynamic['completed_work']=[{'id':w['id'],'result':w['result'],'send_status':w['send_status']} for w in works if w['status']=='returned'][:5]
+    op_work_jobs={r[0] for r in db.execute("SELECT id FROM bg_jobs WHERE kind='operator'")} if job['kind']!='operator' else set()
+    dynamic['active_work']=[{'id':w['id'],'title':w['title'],'status':w['status'],'sources':json.loads(db.execute('SELECT result FROM bg_jobs WHERE id=?',(w['source_job'],)).fetchone()[0]).get('sources',[])} for w in works if w['status'] in ('opening','launching','active') and w['source_job'] not in op_work_jobs]
+    # Group turns only ever see completed work that was actually published to this group.
+    if job['kind']=='operator':
+        dynamic['completed_work']=[{'id':w['id'],'result':w['result'],'reply':w.get('reply'),'send_status':w['send_status']} for w in works if w['status']=='returned'][:5]
+    else:
+        dynamic['completed_work']=[{'id':w['id'],'result':w['sent_text'],'send_status':'sent'} for w in works if w['status']=='returned' and w['send_status']=='sent'][:5]
     # Operator history remains private and is never added to group jobs.
     if job['kind']=='operator':
-        dynamic['private_history']=[{'input':json.loads(r[0]),'answer':json.loads(r[1]).get('draft','')} for r in db.execute("SELECT payload,result FROM bg_jobs WHERE kind='operator' AND state='done' AND id<? ORDER BY id DESC LIMIT 4",(job['id'],))][::-1]
+        dynamic['operator_can_send']=operator_commands.authorized(job,payload)
+        dynamic['recent_cases']=[dict(id=w['id'],title=w['title'],status=w['status'],held=w['held'],
+            reply=(w.get('reply') or '')[:600],sent=w['send_status']) for w in works[:6] if 0<=job['created']-w['created']<=1800]
+        dynamic['private_history']=[{'input':json.loads(r[0]),'answer':json.loads(r[1]).get('draft',''),'group_message':json.loads(r[1]).get('group_message'),'send_status':r[2] or 'not_sent'} for r in db.execute("SELECT j.payload,j.result,s.state FROM bg_jobs j LEFT JOIN bg_sends s ON s.job=j.id WHERE j.kind='operator' AND j.state='done' AND j.result IS NOT NULL AND j.id<? ORDER BY j.id DESC LIMIT 4",(job['id'],))][::-1]
     tail='待处理材料（动态核对用，非规则）：\n'+json.dumps(compact_material(dynamic),ensure_ascii=False,separators=(',',':'))
     if turns[-1]['role']=='user':
         turns[-1]={'role':'user','content':turns[-1]['content']+'\n\n'+tail}
@@ -172,6 +230,11 @@ def run_model(prompt,stop,timeout=240,messages=None):
 def validate(db,job,data):
     if not isinstance(data,dict) or not BASE_FIELDS.issubset(data) or set(data)-set(SCHEMA['required']):raise ValueError('invalid result fields')
     if data.get('participation','ambient') not in ('direct','ambient','rest'):raise ValueError('invalid participation')
+    group_message=data.get('group_message')
+    if group_message is not None:
+        if not operator_commands.authorized(job,json.loads(job['payload'])):raise ValueError('本轮没有明确的后台发群指令')
+        if not isinstance(group_message,str) or not 0<len(group_message.strip())<=1200:raise ValueError('群内回复须为1–1200字')
+        if data['action']!='reply' or data.get('tasks') or data.get('artifact'):raise ValueError('发群指令不能混合其他执行动作')
     reply_seq=data.get('reply_to_seq')
     if reply_seq is not None:
         if type(reply_seq)!=int or not 0<reply_seq<=job['through_seq'] or not db.execute('SELECT 1 FROM context_messages WHERE chat=? AND seq=?',(ctx.PILOT,reply_seq)).fetchone():
@@ -203,20 +266,29 @@ def send(db,job_id,manual=False,override=None):
     import bridge
     with SEND_LOCK:
         job=db.execute('SELECT * FROM bg_jobs WHERE id=?',(job_id,)).fetchone()
-        if not job or job['state']!='done' or job['kind'] not in ('at','shadow'):raise ValueError('该记录不可发群')
+        if not job or job['state']!='done' or job['kind'] not in ('at','shadow','operator'):raise ValueError('该记录不可发群')
+        if not manual and db.execute('''SELECT 1 FROM reply_holds WHERE source_job=? OR source_job IN
+                (SELECT source_job FROM work_items WHERE result_job=?)''',(job_id,job_id)).fetchone():
+            raise ValueError('后台已叫停，未发送')
+        if not manual and job['key'].startswith('work-return:'):
+            if not db.execute('SELECT 1 FROM work_publications WHERE job=?',(job_id,)).fetchone():
+                raise ValueError('该交回没有待执行的发群授权')
         paused=db.execute('SELECT paused FROM bg_control WHERE id=1').fetchone()[0]
-        if not manual and paused:return
+        if not manual and paused and job['kind']!='operator':return
         result=json.loads(job['result'])
+        if job['kind']=='operator':
+            if not operator_commands.authorized(job,json.loads(job['payload'])) or not result.get('group_message'):raise ValueError('本轮没有授权的群内回复')
+            if override is not None:raise ValueError('后台发群须使用本轮生成的群内回复')
         if not manual and job['kind']=='shadow':
             reason=resident.gate(db,job,result)
             if reason:
                 db.execute('UPDATE bg_jobs SET error=? WHERE id=?',(reason,job_id));db.commit();return
         if result['action'] not in ('reply','needs_owner'):raise ValueError('没有可发送回复')
-        text=override if override is not None else result['draft']
+        text=result['group_message'] if job['kind']=='operator' else (override if override is not None else result['draft'])
         if not isinstance(text,str) or not text.strip() or len(text)>1200:raise ValueError('回复须为1–1200字')
         if job['revision']!=resident.revision(db):raise ValueError('规则已更新，请重新生成后发送')
         target=job['target']
-        if job['kind']=='shadow' and 'reply_to_seq' in result:
+        if job['kind'] in ('shadow','operator') and 'reply_to_seq' in result:
             rseq=result['reply_to_seq']
             if rseq is None:
                 target=None
@@ -224,14 +296,20 @@ def send(db,job_id,manual=False,override=None):
                 row=db.execute('SELECT mid FROM context_messages WHERE chat=? AND seq=?',(ctx.PILOT,rseq)).fetchone()
                 if not row:raise ValueError('回复目标不在试点群存档')
                 target=row[0]
+        if not manual and job['kind']=='shadow' and target and db.execute(
+                "SELECT 1 FROM context_messages WHERE chat=? AND mid=? AND json_extract(payload,'$.backfill')=1",
+                (ctx.PILOT,target)).fetchone():
+            raise ValueError('不自动回复历史补收消息')
         if target is not None and not db.execute('SELECT 1 FROM context_messages WHERE chat=? AND mid=?',(ctx.PILOT,target)).fetchone():raise ValueError('回复目标不在试点群存档')
-        if target is None and job['kind']!='shadow':raise ValueError('回复目标不在试点群存档')
+        if target is None and job['kind'] not in ('shadow','operator') and not str(job['key']).startswith('work-return:'):raise ValueError('回复目标不在试点群存档')
         old=db.execute('SELECT * FROM bg_sends WHERE job=?',(job_id,)).fetchone()
         if old:
             if old['state']=='sent':return
             raise ValueError('已有发送尝试但结果未确认，禁止重复发送；请先核查')
         # Persist before network write: ambiguity stops automatic retries.
         if not manual and job['kind']=='shadow':resident.record_attempt(db,job,result)
+        roots=result['answered_roots'] if job['kind']!='operator' and (override is None or override==result['draft']) else []
+        db.execute('INSERT INTO send_checks(job,target,roots,started) VALUES(?,?,?,?)',(job_id,target,json.dumps(roots),time.time()))
         db.execute("INSERT INTO bg_sends VALUES (?,'sending',NULL,?,?)",(job_id,text,time.time()));db.commit()
         try:
             idem=hashlib.sha256(('pilot-bg:'+str(job_id)+':'+(target or ctx.PILOT)).encode()).hexdigest()[:32]
@@ -247,7 +325,6 @@ def send(db,job_id,manual=False,override=None):
             if not isinstance(mid,str) or not mid.startswith('om_'):raise ValueError('missing receipt')
             db.execute("UPDATE bg_sends SET state='unconfirmed',mid=?,updated=? WHERE job=?",(mid,time.time(),job_id));db.commit()
             # Edited operator text must not inherit the model's claims about answered questions.
-            roots=result['answered_roots'] if override is None or override==result['draft'] else []
             state.confirm(db,mid,target or '',roots,lambda m:bridge.get_message(m,ctx.PILOT))
             db.execute("UPDATE bg_sends SET state='sent',updated=? WHERE job=?",(time.time(),job_id));db.commit()
         except Exception:
@@ -275,9 +352,26 @@ def worker(stop):
                 WAKE_WORKER.wait(timeout=15)
                 continue
             try:
-                system_prompt,turns,rev=build_conversation(db,job)
-                flat=runner.render_flat_prompt(system_prompt,turns)
-                data,usage=usage_monitor.measured(db,job['id'],flat,lambda:run_model(system_prompt,stop,messages=turns))
+                if job['kind']=='review':
+                    review_flow.compose(db,job,stop)
+                    continue
+                note=review_flow.followup(db,job)
+                doc=None if note else review_flow.selection(db,job)
+                if note:
+                    rev=resident.revision(db)
+                    usage={}
+                    data=dict(action='reply',draft=note,reason='关联原审阅事项',sources=[],group_message=None,
+                              tasks=[],artifact=None,answered_roots=[],questions=[])
+                elif doc:
+                    rev=resident.revision(db)
+                    usage={}
+                    data=dict(action='needs_owner',draft='已安排后台只读审阅，结论会交回本群机器人。',
+                              reason='审阅指定文档：'+doc['name'],sources=[doc['target'][0]] if doc['target'] else [],
+                              group_message=None,tasks=[],artifact=None,answered_roots=[],questions=[])
+                else:
+                    system_prompt,turns,rev=build_conversation(db,job)
+                    flat=runner.render_flat_prompt(system_prompt,turns)
+                    data,usage=usage_monitor.measured(db,job['id'],flat,lambda:run_model(system_prompt,stop,messages=turns))
                 normalize_answered_roots(db,job,data)
                 validate(db,job,data)
                 if rev!=resident.revision(db):raise RuntimeError('运行期间规则更新，请重新生成；未发送')
@@ -290,9 +384,16 @@ def worker(stop):
                     db.execute('UPDATE shadow_state SET cursor=max(cursor,?) WHERE id=1',(job['through_seq'],))
                 artifacts.propose(db,job,data)
                 auto_tasks.propose(db,job,data,rev)
-                if data.get('artifact') is None and not data.get('tasks'):workitems.propose(db,job,data)
+                if data['action']=='needs_owner' or (data.get('artifact') is None and not data.get('tasks')):
+                    workitems.propose(db,job,data)
                 db.commit()
+                if doc and job['kind']=='at':
+                    continue
+                if job['kind']=='at' and db.execute("SELECT 1 FROM work_items WHERE source_job=? AND status IN ('opening','launching','active','returned')",(job['id'],)).fetchone():
+                    continue
                 if job['kind'] in ('at','shadow') and data['action'] in ('reply','needs_owner') and not data.get('tasks'):
+                    send(db,job['id'])
+                elif job['kind']=='operator' and data.get('group_message'):
                     send(db,job['id'])
                 # Event-boundary check: wake compaction thread only when active window reaches high watermark.
                 if memory_compaction.compaction_candidate(db):
@@ -316,7 +417,9 @@ def public_state(db):
         receipt=db.execute('SELECT state,mid,text FROM bg_sends WHERE job=?',(r['id'],)).fetchone();item['send']=dict(receipt) if receipt else None
         jobs.append(item)
     recent=[dict(seq=r[0],message=json.loads(r[1])) for r in db.execute('SELECT seq,payload FROM context_messages WHERE chat=? ORDER BY seq DESC LIMIT 25',(ctx.PILOT,))]
-    return {'paused':bool(db.execute('SELECT paused FROM bg_control WHERE id=1').fetchone()[0]),'jobs':jobs,'messages':recent,'conversation':state.snapshot(db),'work':workitems.snapshot(db),'lessons':workitems.memory(db),'guidance':resident.guidance(db),'settings':resident.settings(db),'artifacts':artifacts.snapshot(db),'people':artifacts.PEOPLE,'memory':memory_compaction.state(db)}
+    import watch
+    issues=watch.report(db)
+    return {'issues':issues,'alerts':watch.alerts(db,issues),'paused':bool(db.execute('SELECT paused FROM bg_control WHERE id=1').fetchone()[0]),'jobs':jobs,'messages':recent,'conversation':state.snapshot(db),'work':workitems.snapshot(db),'lessons':workitems.memory(db),'guidance':resident.guidance(db),'settings':resident.settings(db),'artifacts':artifacts.snapshot(db),'people':artifacts.PEOPLE,'memory':memory_compaction.state(db)}
 
 def query_records(db,kind,q='',flt='all',sender='',page=1,page_size=15):
     page=max(1,int(page));page_size=max(1,min(50,int(page_size)))
@@ -347,7 +450,12 @@ def query_records(db,kind,q='',flt='all',sender='',page=1,page_size=15):
             item['result']=res;item['send']=snd
             matched.append(item)
     elif kind=='private':
-        rows=db.execute("SELECT * FROM bg_jobs WHERE kind='operator' ORDER BY id DESC").fetchall()
+        rows=db.execute("""SELECT j.*,w.status work_state,w.error work_error,o.result composed,o.error compose_error,
+                           o.state compose_state,s.state delivery,s.text sent_body FROM bg_jobs j
+                           LEFT JOIN work_items w ON w.source_job=j.id
+                           LEFT JOIN bg_jobs o ON o.id=w.result_job
+                           LEFT JOIN bg_sends s ON s.job=o.id
+                           WHERE j.kind='operator' ORDER BY j.id DESC""").fetchall()
         matched=[]
         for r in rows:
             inp=json.loads(r['payload']) if r['payload'] else {}
@@ -357,6 +465,12 @@ def query_records(db,kind,q='',flt='all',sender='',page=1,page_size=15):
                 if needle not in hay:continue
             item={k:r[k] for k in ('id','kind','state','created','updated','error')}
             item['input']=inp;item['result']=res
+            if r['work_state']:
+                item['handoff']=dict(state=r['compose_state'] or r['work_state'],delivery=r['delivery'],
+                    error=r['work_error'] or r['compose_error'],
+                    text=r['sent_body'] or json.loads(r['composed'] or '{}').get('draft'))
+            receipt=db.execute('SELECT state,mid,text FROM bg_sends WHERE job=?',(r['id'],)).fetchone()
+            item['send']=dict(receipt) if receipt else None
             matched.append(item)
     else:
         raise ValueError('未知的记录类型')
@@ -386,6 +500,10 @@ def cleanup_records(db,target,keep=20):
         if target=='private':
             rows=db.execute("SELECT id FROM bg_jobs WHERE kind='operator' AND state IN ('done','error') ORDER BY id DESC").fetchall()
             protected={r[0] for r in db.execute('SELECT job FROM artifacts WHERE job IS NOT NULL')}
+            protected|={r[0] for r in db.execute('SELECT job FROM bg_sends')}
+            protected|={r[0] for r in db.execute("SELECT id FROM bg_jobs WHERE kind='operator' AND json_extract(result,'$.group_message') IS NOT NULL")}
+            protected|={r[0] for r in db.execute('SELECT source_job FROM work_items WHERE source_job IS NOT NULL')}
+            protected|={r[0] for r in db.execute('SELECT result_job FROM work_items WHERE result_job IS NOT NULL')}
             victim=[r[0] for r in rows[keep:] if r[0] not in protected]
             for i in victim:
                 db.execute("DELETE FROM bg_jobs WHERE id=? AND state IN ('done','error')", (i,))
@@ -406,7 +524,7 @@ def cleanup_records(db,target,keep=20):
             protected_mids={r[0] for r in db.execute("SELECT target FROM bg_jobs WHERE state IN ('queued','running') AND target IS NOT NULL")}
             protected_mids|={r[0] for r in db.execute("SELECT j.target FROM bg_sends s JOIN bg_jobs j ON j.id=s.job WHERE s.state IN ('sending','unconfirmed') AND j.target IS NOT NULL")}
             # Preserve both trigger and actual reply target, plus every source of a pending reply.
-            for j in db.execute("SELECT target,result FROM bg_jobs WHERE kind IN ('at','shadow') AND state='done' AND json_extract(result,'$.action') IN ('reply','needs_owner')"):
+            for j in db.execute("SELECT target,result FROM bg_jobs WHERE kind IN ('at','shadow','operator') AND (kind!='operator' OR json_extract(result,'$.group_message') IS NOT NULL) AND state='done' AND json_extract(result,'$.action') IN ('reply','needs_owner')"):
                 if j['target']:protected_mids.add(j['target'])
                 result=json.loads(j['result'])
                 protected_seqs.update(result.get('sources',[]))
@@ -415,13 +533,13 @@ def cleanup_records(db,target,keep=20):
             protected_mids|={r[0] for r in db.execute("SELECT reply_to FROM send_receipts WHERE reply_to!=''")}
             for a in db.execute("SELECT evidence FROM artifacts WHERE evidence IS NOT NULL AND status NOT IN ('shared','verified')"):
                 protected_seqs.update(x['seq'] for x in json.loads(a[0]))
-            for r in db.execute("SELECT j.result FROM work_items w JOIN bg_jobs j ON j.id=w.source_job WHERE w.status IN ('proposed','opening','active') AND j.result IS NOT NULL"):
+            for r in db.execute("SELECT j.result FROM work_items w JOIN bg_jobs j ON j.id=w.source_job WHERE w.status IN ('proposed','opening','launching','active') AND j.result IS NOT NULL"):
                 try:
                     result=json.loads(r[0])
                     protected_seqs.update(result.get('sources',[]))
                     protected_seqs.update(q['root_seq'] for q in result.get('questions',[]))
                 except (ValueError,TypeError):pass
-            protected_mids|={r[0] for r in db.execute("SELECT j.target FROM work_items w JOIN bg_jobs j ON j.id=w.source_job WHERE w.status IN ('proposed','opening','active') AND j.target IS NOT NULL")}
+            protected_mids|={r[0] for r in db.execute("SELECT j.target FROM work_items w JOIN bg_jobs j ON j.id=w.source_job WHERE w.status IN ('proposed','opening','launching','active') AND j.target IS NOT NULL")}
             victim=[seq for seq,mid in rows if seq<=watermark and seq not in keep_set and seq not in protected_seqs and mid not in protected_mids]
             for seq in victim:
                 db.execute('DELETE FROM context_messages WHERE chat=? AND seq=?',(ctx.PILOT,seq))
@@ -479,14 +597,8 @@ class Handler(BaseHTTPRequestHandler):
                     if type(data.get('paused'))!=bool:raise ValueError('invalid pause')
                     with SEND_LOCK:db.execute('UPDATE bg_control SET paused=? WHERE id=1',(int(data['paused']),));db.commit()
                 elif self.path=='/api/operator':
-                    text=data.get('text','')
-                    if not isinstance(text,str) or not 0<len(text.strip())<=4000:raise ValueError('请输入1–4000字')
-                    n=db.execute('SELECT coalesce(max(seq),0) FROM context_messages WHERE chat=?',(ctx.PILOT,)).fetchone()[0]
-                    persistent=data.get('persistent',False)
-                    if type(persistent)!=bool:raise ValueError('invalid persistent')
-                    if persistent:
-                        with SEND_LOCK:resident.add_guidance(db,text)
-                    enqueue(db,secrets.token_hex(16),'operator',{'text':text,'persistent':persistent},n)
+                    ident=enqueue_operator(db,data.get('text',''),data.get('persistent',False),data.get('request_id'),data.get('allow_send',False))
+                    return self.reply({'ok':True,'job':ident})
                 elif self.path=='/api/proactive':
                     with SEND_LOCK:resident.set_proactive(db,data.get('enabled'))
                 elif self.path=='/api/guidance-disable':
@@ -529,15 +641,19 @@ def compaction_worker(stop):
         db.close()
 
 def start(stop):
-    with connect() as db:
-        setup(db)
-        db.execute("UPDATE bg_jobs SET state='error',error='后台重启中断；未自动重试',updated=? WHERE state='running'",(time.time(),))
-        db.execute("UPDATE bg_sends SET state='unconfirmed' WHERE state='sending'");db.commit()
-        db.execute("UPDATE work_items SET status='error',error='创建时后台重启，请核查已有会话，未自动重试' WHERE status='opening'");db.commit()
-        db.execute("UPDATE artifacts SET status='unconfirmed',error='执行期间服务重启，需核查，未自动重试' WHERE status='creating'")
-        db.execute("UPDATE artifacts SET status='share_unconfirmed',error='发布期间服务重启，需核查，未自动重试' WHERE status='sharing'");db.commit()
-    with connect() as db:shadow.recover(db)
     server=ThreadingHTTPServer(('127.0.0.1',PORT),Handler)
+    try:
+        with connect() as db:
+            setup(db)
+            db.execute("UPDATE bg_jobs SET state='error',error='后台重启中断；未自动重试',updated=? WHERE state='running'",(time.time(),))
+            db.execute("UPDATE bg_sends SET state='unconfirmed' WHERE state='sending'");db.commit()
+            db.execute("UPDATE work_items SET status='error',error='创建时后台重启，请核查已有会话，未自动重试' WHERE status IN ('opening','launching','active')");db.commit()
+            db.execute("UPDATE artifacts SET status='unconfirmed',error='执行期间服务重启，需核查，未自动重试' WHERE status='creating'")
+            db.execute("UPDATE artifacts SET status='share_unconfirmed',error='发布期间服务重启，需核查，未自动重试' WHERE status='sharing'");db.commit()
+        with connect() as db:shadow.recover(db)
+    except Exception:
+        server.server_close()
+        raise
     threading.Thread(target=server.serve_forever,daemon=True).start()
     threading.Thread(target=worker_runtime.run,args=(stop,lambda:worker(stop),lambda:worker_runtime.recover_kind('generation')),daemon=True).start()
     threading.Thread(target=compaction_worker,args=(stop,),daemon=True).start()

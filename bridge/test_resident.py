@@ -27,6 +27,17 @@ class ResidentTests(unittest.TestCase):
         j=self.new_job()
         r.record_attempt(self.db,j,dict(self.result(),participation='direct'),self.now()-30)
         self.assertIsNone(r.gate(self.db,j,dict(self.result(),participation='ambient'),self.now()))
+    def test_support_can_join_again_without_flooding(self):
+        j=self.new_job();now=self.now();amb=dict(self.result(),participation='ambient')
+        for i in range(3):
+            r.record_attempt(self.db,dict(j,id=100+i),amb,now-180+i*60)
+        cfg=r.group_config
+        with patch.dict(cfg.CONFIG,chat=cfg.DEPLOYED_CHATS[cfg.SERVICE_ROOT]):
+            self.assertIsNone(r.gate(self.db,j,amb,now))
+            self.assertIn('冷却',r.gate(self.db,j,amb,now-30))
+        with patch.dict(cfg.CONFIG,chat=cfg.DEPLOYED_CHATS[cfg.SERVICE_ROOT/'groups/automation']):
+            self.assertIn('上限',r.gate(self.db,j,amb,now))
+
     def test_ambient_hourly_cap_backoff_and_two_person_block(self):
         j=self.new_job();now=self.now();amb=dict(self.result(),participation='ambient')
         # Hourly cap of 2 ambient replies.
@@ -45,7 +56,13 @@ class ResidentTests(unittest.TestCase):
         for idx,who in enumerate(['ou_a','ou_b','ou_a','ou_b']):
             seq=c.archive(self.db,c.PILOT,dict(id=f'om_ab_{idx}',sender=who,sender_type='user',time=str(start+idx*10000),type='text',text='来回聊'))
         j2=dict(j,through_seq=seq)
-        self.assertIn('两人',r.gate(self.db,j2,amb,now))
+        cfg=r.group_config
+        with patch.dict(cfg.CONFIG, chat=cfg.DEPLOYED_CHATS[cfg.SERVICE_ROOT/'groups/automation']):
+            self.assertIn('两人',r.gate(self.db,j2,amb,now))
+        with patch.dict(cfg.CONFIG, chat=cfg.DEPLOYED_CHATS[cfg.SERVICE_ROOT]):
+            self.assertIsNone(r.gate(self.db,j2,amb,now))
+            r.record_attempt(self.db,j2,amb,now-10)
+            self.assertIn('冷却',r.gate(self.db,j2,amb,now))
     def test_new_messages_cancel_stale_candidate(self):
         j=self.new_job()
         start=self.db.execute('SELECT enabled_ms FROM context_settings').fetchone()[0]
